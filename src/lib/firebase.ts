@@ -1,9 +1,12 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
+  type UserCredential,
 } from 'firebase/auth';
 import {
   getFirestore,
@@ -18,7 +21,61 @@ export const auth = getAuth(app);
 export const googleAuthProvider = new GoogleAuthProvider();
 googleAuthProvider.setCustomParameters({ prompt: 'select_account' });
 
-export const signInWithGoogle = () => signInWithPopup(auth, googleAuthProvider);
+export function formatFirebaseAuthError(err: unknown): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code)
+      : '';
+  const hostname =
+    typeof window !== 'undefined' && window.location?.hostname
+      ? window.location.hostname
+      : 'this domain';
+
+  if (code === 'auth/unauthorized-domain') {
+    return `Domain "${hostname}" is not authorized in Firebase Authentication. Add "${hostname}" under Firebase Console → Authentication → Settings → Authorized domains.`;
+  }
+  if (code === 'auth/popup-closed-by-user') {
+    return 'Google sign-in popup was closed before completing authentication.';
+  }
+  if (code === 'auth/cancelled-popup-request') {
+    return 'Previous sign-in request was cancelled. Please try again.';
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'Network error while contacting Firebase Authentication. Check your connection and try again.';
+  }
+  if (err instanceof Error && err.message) {
+    return err.message;
+  }
+  return 'Google authentication failed. Please try again.';
+}
+
+export async function signInWithGoogle(): Promise<UserCredential | null> {
+  try {
+    return await signInWithPopup(auth, googleAuthProvider);
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : '';
+    if (
+      code === 'auth/popup-blocked' ||
+      code === 'auth/operation-not-supported-in-this-environment'
+    ) {
+      await signInWithRedirect(auth, googleAuthProvider);
+      return null;
+    }
+    throw new Error(formatFirebaseAuthError(err));
+  }
+}
+
+export async function consumeRedirectSignIn(): Promise<void> {
+  try {
+    await getRedirectResult(auth);
+  } catch (err) {
+    throw new Error(formatFirebaseAuthError(err));
+  }
+}
+
 export const logOut = () => signOut(auth);
 
 export enum OperationType {

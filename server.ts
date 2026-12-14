@@ -4,7 +4,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createServer as createViteServer } from 'vite';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import { adminAuth } from './src/lib/firebase-admin.ts';
 
@@ -16,18 +15,25 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 
 const firebaseConfig = JSON.parse(
   fs.readFileSync(path.join(__dirname, 'firebase-applet-config.json'), 'utf8'),
-) as { projectId: string; firestoreDatabaseId: string };
+) as { projectId: string; firestoreDatabaseId: string; appId?: string };
 
-// Ephemeral in-memory fallback keys if env vars are unset
-const EPHEMERAL_TOKEN_SECRET = crypto.randomBytes(32);
-const EPHEMERAL_BIOMETRIC_KEY = crypto.randomBytes(32);
+// Deterministic project-scoped fallback keys when env vars are unset so deploys & multi-instance Cloud Run
+// keep existing AES-256-GCM biometric templates decryptable and HMAC tokens verifiable across instances.
+const DETERMINISTIC_TOKEN_SECRET = crypto
+  .createHash('sha256')
+  .update(`vericampus-token:${firebaseConfig.projectId}:${firebaseConfig.firestoreDatabaseId}:${firebaseConfig.appId || ''}`)
+  .digest();
+const DETERMINISTIC_BIOMETRIC_KEY = crypto
+  .createHash('sha256')
+  .update(`vericampus-biometric:${firebaseConfig.projectId}:${firebaseConfig.firestoreDatabaseId}:${firebaseConfig.appId || ''}`)
+  .digest();
 
 function getTokenSecret(): Buffer {
   const configured = process.env.VERIFICATION_TOKEN_SECRET;
   if (configured && configured.trim().length >= 16) {
     return crypto.createHash('sha256').update(configured).digest();
   }
-  return EPHEMERAL_TOKEN_SECRET;
+  return DETERMINISTIC_TOKEN_SECRET;
 }
 
 function getBiometricKey(): Buffer {
@@ -35,7 +41,7 @@ function getBiometricKey(): Buffer {
   if (configured && configured.trim().length >= 8) {
     return crypto.createHash('sha256').update(configured).digest();
   }
-  return EPHEMERAL_BIOMETRIC_KEY;
+  return DETERMINISTIC_BIOMETRIC_KEY;
 }
 
 let configurableFaceThreshold = Math.min(
@@ -396,7 +402,13 @@ async function startServer() {
 
   // Health & Server Time (Asia/Kolkata)
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, timezone: 'Asia/Kolkata', serverTime: getKolkataTimeInfo() });
+    res.json({
+      ok: true,
+      mode: IS_PROD ? 'production' : 'development',
+      projectId: firebaseConfig.projectId,
+      timezone: 'Asia/Kolkata',
+      serverTime: getKolkataTimeInfo(),
+    });
   });
 
   app.get('/api/time/server', (_req, res) => {
@@ -677,8 +689,21 @@ async function startServer() {
       }
     }
 
+    const challengeToken = signVerificationToken({
+      type: 'LIVENESS_CHALLENGE',
+      challengeId,
+      uid,
+      studentId,
+      sessionId,
+      classroomId,
+      sequence,
+      issuedAt,
+      expiresAt,
+    });
+
     res.json({
       challengeId,
+      challengeToken,
       sequence,
       expiresAt,
       padThresholds: configurablePadThresholds,
@@ -693,6 +718,7 @@ async function startServer() {
     const uid = req.user!.uid;
     const {
       challengeId,
+      challengeToken,
       studentId,
       sessionId,
       classroomId,
@@ -703,6 +729,7 @@ async function startServer() {
       depthParallaxScore,
     } = req.body as {
       challengeId?: string;
+      challengeToken?: string;
       studentId?: string;
       sessionId?: string;
       classroomId?: string;
@@ -727,12 +754,43 @@ async function startServer() {
       return;
     }
 
-    const challenge = activeChallenges.get(challengeId);
+    let challenge: ChallengeSession | undefined = activeChallenges.get(challengeId);
+    if (!challenge && typeof challengeToken === 'string' && challengeToken.length > 0) {
+      const decodedChallenge = verifySignedToken<{
+        type: string;
+        challengeId: string;
+        uid: string;
+        studentId: string;
+        sessionId: string;
+        classroomId: string;
+        sequence: Array<'BLINK_EYES' | 'TURN_LEFT' | 'TURN_RIGHT' | 'LOOK_STRAIGHT'>;
+        issuedAt: number;
+        expiresAt: number;
+      }>(challengeToken);
+      if (
+        decodedChallenge &&
+        decodedChallenge.type === 'LIVENESS_CHALLENGE' &&
+        decodedChallenge.challengeId === challengeId
+      ) {
+        challenge = {
+          challengeId: decodedChallenge.challengeId,
+          uid: decodedChallenge.uid,
+          studentId: decodedChallenge.studentId,
+          sessionId: decodedChallenge.sessionId,
+          classroomId: decodedChallenge.classroomId,
+          sequence: decodedChallenge.sequence,
+          issuedAt: decodedChallenge.issuedAt,
+          expiresAt: decodedChallenge.expiresAt,
+          consumed: usedTokenNonces.has(challengeId),
+        };
+      }
+    }
+
     if (!challenge) {
       res.status(403).json({ verified: false, error: 'Liveness challenge not found or expired.' });
       return;
     }
-    if (challenge.consumed) {
+    if (challenge.consumed || usedTokenNonces.has(challengeId)) {
       res.status(403).json({ verified: false, error: 'Liveness challenge has already been used.' });
       return;
     }
@@ -753,6 +811,7 @@ async function startServer() {
 
     // Consume immediately (single-use enforcement)
     challenge.consumed = true;
+    usedTokenNonces.add(challengeId);
 
     if (typeof maxFacesDetected !== 'number' || maxFacesDetected !== 1) {
       res.status(403).json({
@@ -1049,13 +1108,32 @@ async function startServer() {
     });
   });
 
+  // Ensure unknown /api/* paths return structured JSON 404 instead of SPA HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API route not found.' });
+  });
+
   if (IS_PROD) {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
+    const publicMediapipePath = path.resolve(__dirname, 'public', 'mediapipe');
+    const setStaticHeaders = (res: Response, filePath: string) => {
+      if (filePath.endsWith('.wasm')) {
+        res.setHeader('Content-Type', 'application/wasm');
+      } else if (filePath.endsWith('.js') || filePath.endsWith('.mjs')) {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      } else if (filePath.endsWith('.task')) {
+        res.setHeader('Content-Type', 'application/octet-stream');
+      }
+    };
+    app.use(express.static(distPath, { setHeaders: setStaticHeaders }));
+    if (fs.existsSync(publicMediapipePath)) {
+      app.use('/mediapipe', express.static(publicMediapipePath, { setHeaders: setStaticHeaders }));
+    }
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   } else {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

@@ -389,7 +389,7 @@ service cloud.firestore {
     }
 
     match /students/{studentId} {
-      allow get: if isValidId(studentId) && isVerifiedUser() && (isAdmin() || isFaculty() || existing().uid == request.auth.uid);
+      allow get: if isValidId(studentId) && isVerifiedUser() && (isAdmin() || isFaculty() || resource == null || existing().uid == request.auth.uid);
       allow list: if isVerifiedUser() && (isAdmin() || isFaculty() || existing().uid == request.auth.uid);
       allow create: if isValidId(studentId) && isVerifiedUser() && isValidStudent(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time && exists(/databases/$(database)/documents/departments/$(incoming().departmentId)) && exists(/databases/$(database)/documents/classes/$(incoming().classId)) && (
         isAdmin() ||

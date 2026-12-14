@@ -101,6 +101,7 @@ export function AttendanceVerificationFlow({
   // Liveness state
   const [muted, setMuted] = useState(false);
   const [challengeId, setChallengeId] = useState<string | null>(null);
+  const [challengeToken, setChallengeToken] = useState<string | null>(null);
   const [sequence, setSequence] = useState<LivenessChallengeType[]>([]);
   const [challengeExpiresAt, setChallengeExpiresAt] = useState<number>(0);
   const [secondsLeft, setSecondsLeft] = useState<number>(90);
@@ -138,6 +139,8 @@ export function AttendanceVerificationFlow({
   uidRef.current = uid;
   const sequenceRef = useRef(sequence);
   sequenceRef.current = sequence;
+  const challengeTokenRef = useRef(challengeToken);
+  challengeTokenRef.current = challengeToken;
   const beaconIsSimulatedRef = useRef(beaconIsSimulated);
   beaconIsSimulatedRef.current = beaconIsSimulated;
 
@@ -232,6 +235,7 @@ export function AttendanceVerificationFlow({
       });
       const chJson = (await chRes.json()) as {
         challengeId?: string;
+        challengeToken?: string;
         sequence?: LivenessChallengeType[];
         expiresAt?: number;
         error?: string;
@@ -241,6 +245,7 @@ export function AttendanceVerificationFlow({
       }
 
       setChallengeId(chJson.challengeId);
+      setChallengeToken(chJson.challengeToken || null);
       setSequence(chJson.sequence);
       setChallengeExpiresAt(chJson.expiresAt || Date.now() + 90_000);
       setActiveStepIdx(0);
@@ -483,6 +488,7 @@ export function AttendanceVerificationFlow({
             method: 'POST',
             body: JSON.stringify({
               challengeId,
+              challengeToken: challengeTokenRef.current,
               studentId: currentStudentId,
               sessionId: activeSession.id,
               classroomId: activeSession.classroomId,

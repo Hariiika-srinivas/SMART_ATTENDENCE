@@ -7,7 +7,13 @@ import React, {
   useState,
 } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { auth, logOut, signInWithGoogle } from '../lib/firebase';
+import {
+  auth,
+  consumeRedirectSignIn,
+  formatFirebaseAuthError,
+  logOut,
+  signInWithGoogle,
+} from '../lib/firebase';
 import {
   bootstrapInitialAdmin,
   getFacultyById,
@@ -44,6 +50,9 @@ interface AuthContextValue {
   activePortal: UserRole;
   setActivePortal: (role: UserRole) => void;
   serverTime: ServerTimeInfo | null;
+  signingIn: boolean;
+  authError: string | null;
+  clearAuthError: () => void;
   refreshProfile: () => Promise<void>;
   refreshServerTime: () => Promise<void>;
   claimInitialAdmin: () => Promise<void>;
@@ -75,6 +84,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [facultyAuthMode, setFacultyAuthMode] = useState<AuthFormMode>('signin');
   const [activePortal, setActivePortal] = useState<UserRole>('student');
   const [serverTime, setServerTime] = useState<ServerTimeInfo | null>(null);
+  const [signingIn, setSigningIn] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
 
   const requestedPortalRef = useRef<UserRole | null>(null);
   const requestedAuthModeRef = useRef<AuthFormMode | null>(null);
@@ -82,6 +93,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const activeFacultyIdRef = useRef<string | null>(null);
   const studentUnlockedRef = useRef(false);
   const facultyUnlockedRef = useRef(false);
+
+  const clearAuthError = useCallback(() => {
+    setAuthError(null);
+  }, []);
 
   const refreshServerTime = useCallback(async () => {
     try {
@@ -156,10 +171,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      const pendingPortal = requestedPortalRef.current;
-      const pendingAuthMode = requestedAuthModeRef.current;
+      let pendingPortal = requestedPortalRef.current;
+      let pendingAuthMode = requestedAuthModeRef.current;
       requestedPortalRef.current = null;
       requestedAuthModeRef.current = null;
+
+      try {
+        if (!pendingPortal) {
+          const storedPortal = window.sessionStorage.getItem('vc_pending_portal') as UserRole | null;
+          if (storedPortal === 'student' || storedPortal === 'faculty' || storedPortal === 'admin') {
+            pendingPortal = storedPortal;
+          }
+        }
+        if (!pendingAuthMode) {
+          const storedMode = window.sessionStorage.getItem('vc_pending_auth_mode') as AuthFormMode | null;
+          if (storedMode === 'signin' || storedMode === 'signup') {
+            pendingAuthMode = storedMode;
+          }
+        }
+        window.sessionStorage.removeItem('vc_pending_portal');
+        window.sessionStorage.removeItem('vc_pending_auth_mode');
+      } catch {
+        // ignore storage errors
+      }
 
       setStudentId(resolved.studentId);
       setStudentProfile(resolved.studentProfile);
@@ -211,6 +245,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       } else {
         setActivePortal('student');
       }
+    } catch (err) {
+      let msg = err instanceof Error ? err.message : 'Unable to load user permissions.';
+      try {
+        const parsed = JSON.parse(msg) as { error?: string; path?: string };
+        if (parsed.error) msg = `${parsed.error}${parsed.path ? ` (${parsed.path})` : ''}`;
+      } catch {
+        // plain string
+      }
+      setAuthError(msg);
     } finally {
       if (!preserveSession) {
         setLoadingRole(false);
@@ -227,9 +270,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [refreshServerTime]);
 
   useEffect(() => {
+    void consumeRedirectSignIn().catch((err) => {
+      setAuthError(err instanceof Error ? err.message : formatFirebaseAuthError(err));
+    });
     const unsub = onAuthStateChanged(auth, (u) => {
       setUser(u);
       setAuthReady(true);
+      if (u) {
+        setAuthError(null);
+      }
       void loadRoles(u);
     });
     return unsub;
@@ -242,8 +291,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const claimInitialAdmin = useCallback(async () => {
     const current = auth.currentUser;
     if (!current) throw new Error('Must be signed in.');
-    await bootstrapInitialAdmin(current.uid, current.email || '', current.displayName);
-    await loadRoles(current, true);
+    setAuthError(null);
+    try {
+      await bootstrapInitialAdmin(current.uid, current.email || '', current.displayName);
+      await loadRoles(current, true);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Could not provision initial administrator role.');
+    }
   }, [loadRoles]);
 
   const activateStudentSession = useCallback((student: StudentRecord) => {
@@ -284,6 +338,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const loginWithGoogle = useCallback(
     async (targetPortal?: UserRole, initialAuthMode?: AuthFormMode) => {
+      setAuthError(null);
       if (targetPortal) {
         requestedPortalRef.current = targetPortal;
       }
@@ -295,12 +350,34 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setFacultyAuthMode(initialAuthMode);
         }
       }
-      await signInWithGoogle();
+      try {
+        if (targetPortal) {
+          window.sessionStorage.setItem('vc_pending_portal', targetPortal);
+        } else {
+          window.sessionStorage.removeItem('vc_pending_portal');
+        }
+        if (initialAuthMode) {
+          window.sessionStorage.setItem('vc_pending_auth_mode', initialAuthMode);
+        } else {
+          window.sessionStorage.removeItem('vc_pending_auth_mode');
+        }
+      } catch {
+        // ignore storage errors
+      }
+      setSigningIn(true);
+      try {
+        await signInWithGoogle();
+      } catch (err) {
+        setAuthError(err instanceof Error ? err.message : formatFirebaseAuthError(err));
+      } finally {
+        setSigningIn(false);
+      }
     },
     [],
   );
 
   const logout = useCallback(async () => {
+    setAuthError(null);
     requestedPortalRef.current = null;
     requestedAuthModeRef.current = null;
     activeStudentIdRef.current = null;
@@ -311,6 +388,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setFacultySessionUnlocked(false);
     setStudentAuthPending(false);
     setFacultyAuthPending(false);
+    try {
+      window.sessionStorage.removeItem('vc_pending_portal');
+      window.sessionStorage.removeItem('vc_pending_auth_mode');
+    } catch {
+      // ignore
+    }
     await logOut();
   }, []);
 
@@ -337,6 +420,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         activePortal,
         setActivePortal,
         serverTime,
+        signingIn,
+        authError,
+        clearAuthError,
         refreshProfile,
         refreshServerTime,
         claimInitialAdmin,

@@ -304,13 +304,17 @@ export function BiometricEnrollmentModal({
     setBusy(true);
     try {
       await deleteStudentFaceEmbedding(student.id);
-      await logAuditAction({
-        actorUid: uid,
-        action: 'BIOMETRIC_TEMPLATE_DELETED',
-        entityType: 'face_embedding',
-        entityId: student.id,
-        reason: 'Student requested biometric template deletion and revocation.',
-      });
+      try {
+        await logAuditAction({
+          actorUid: uid,
+          action: 'BIOMETRIC_TEMPLATE_DELETED',
+          entityType: 'face_embedding',
+          entityId: student.id,
+          reason: 'Student requested biometric template deletion and revocation.',
+        });
+      } catch {
+        // Non-blocking: students do not have direct audit_logs write permission
+      }
       await onCompleted();
       onClose();
     } catch (err) {

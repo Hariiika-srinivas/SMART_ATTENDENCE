@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   Bluetooth,
   Clock,
   Loader2,
@@ -7,6 +8,7 @@ import {
   ScanFace,
   ShieldCheck,
   UserPlus,
+  X,
 } from 'lucide-react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -23,6 +25,9 @@ function AppShell() {
     adminBootstrapClaimed,
     activePortal,
     setActivePortal,
+    signingIn,
+    authError,
+    clearAuthError,
     claimInitialAdmin,
     loginWithGoogle,
     logout,
@@ -99,11 +104,16 @@ function AppShell() {
             ) : (
               <button
                 type="button"
+                disabled={signingIn}
                 onClick={() => void loginWithGoogle()}
-                className="min-h-[40px] px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium flex items-center gap-2 whitespace-nowrap transition-colors"
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-xs font-medium flex items-center gap-2 whitespace-nowrap transition-colors"
               >
-                <LogIn className="w-3.5 h-3.5" />
-                Sign In
+                {signingIn ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <LogIn className="w-3.5 h-3.5" />
+                )}
+                {signingIn ? 'Signing In...' : 'Sign In'}
               </button>
             )}
           </div>
@@ -111,6 +121,22 @@ function AppShell() {
       </header>
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
+        {authError && (
+          <div className="mb-6 p-4 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs sm:text-sm text-rose-200 flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              <span>{authError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={clearAuthError}
+              aria-label="Dismiss authentication message"
+              className="text-rose-300 hover:text-white shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
         {!authReady || loadingRole ? (
           <div className="py-24 flex flex-col items-center justify-center gap-3 text-sm text-slate-300">
             <Loader2 className="w-6 h-6 animate-spin text-blue-400" />
