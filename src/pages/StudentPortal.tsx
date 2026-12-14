@@ -364,11 +364,11 @@ export function StudentPortal() {
       </div>
 
       {/* Mobile Clock & Refresh Strip */}
-      <div className="md:hidden flex items-center justify-between gap-2 text-xs text-slate-400 bg-[#111C33] border border-slate-800 rounded-xl px-3.5 py-2">
+      <div className="md:hidden flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 bg-[#111C33] border border-slate-800 rounded-xl px-3.5 py-2">
         <span className="font-mono tabular-nums">
           {serverTime ? `${serverTime.date} · ${serverTime.time} IST` : 'Syncing clock...'}
         </span>
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
             onClick={() => {
@@ -390,6 +390,14 @@ export function StudentPortal() {
           >
             <UserPlus className="w-3.5 h-3.5" />
             Sign Up
+          </button>
+          <button
+            type="button"
+            onClick={() => lockStudentSession()}
+            className="text-rose-300 hover:text-rose-200 font-medium flex items-center gap-1"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Sign Out
           </button>
           <button
             type="button"

@@ -11,6 +11,7 @@ import {
   X,
   AlertTriangle,
   Radio,
+  RefreshCw,
 } from 'lucide-react';
 import { authFetch } from '../lib/firebase';
 import {
@@ -18,6 +19,8 @@ import {
   drawFaceLandmarksOverlay,
   extractBiometricEmbedding,
   getFaceLandmarker,
+  getFaceVisionStatus,
+  reloadFaceLandmarker,
   type FaceAnalysisResult,
 } from '../services/faceVision';
 import {
@@ -104,6 +107,10 @@ export function AttendanceVerificationFlow({
   const [activeStepIdx, setActiveStepIdx] = useState(0);
   const [analysis, setAnalysis] = useState<FaceAnalysisResult | null>(null);
   const [modelReady, setModelReady] = useState(false);
+  const [mediapipeError, setMediapipeError] = useState<string | null>(null);
+  const [reloadingModel, setReloadingModel] = useState(false);
+  const [mediapipeReloadKey, setMediapipeReloadKey] = useState(0);
+  const [delegateLabel, setDelegateLabel] = useState<'GPU' | 'CPU'>('GPU');
   const [completedBadge, setCompletedBadge] = useState<string | null>(null);
 
   // Final result state
@@ -119,6 +126,20 @@ export function AttendanceVerificationFlow({
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
+
+  // Stable refs to prevent 15-second parent clock ticks from restarting the camera / MediaPipe loop
+  const onMarkedRef = useRef(onMarked);
+  onMarkedRef.current = onMarked;
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+  const studentIdRef = useRef(student.id);
+  studentIdRef.current = student.id;
+  const uidRef = useRef(uid);
+  uidRef.current = uid;
+  const sequenceRef = useRef(sequence);
+  sequenceRef.current = sequence;
+  const beaconIsSimulatedRef = useRef(beaconIsSimulated);
+  beaconIsSimulatedRef.current = beaconIsSimulated;
 
   // Liveness tracking refs
   const stepResultsRef = useRef<LivenessChallengeStepResult[]>([]);
@@ -143,9 +164,9 @@ export function AttendanceVerificationFlow({
   ) => {
     try {
       await createVerificationLog({
-        studentId: student.id,
-        uid,
-        sessionId: session.id,
+        studentId: studentIdRef.current,
+        uid: uidRef.current,
+        sessionId: sessionRef.current.id,
         beaconStatus,
         livenessStatus,
         faceMatchStatus,
@@ -223,6 +244,8 @@ export function AttendanceVerificationFlow({
       setSequence(chJson.sequence);
       setChallengeExpiresAt(chJson.expiresAt || Date.now() + 90_000);
       setActiveStepIdx(0);
+      setMediapipeError(null);
+      setModelReady(false);
       stepResultsRef.current = [];
       stepStartRef.current = Date.now();
       blinkPhaseRef.current = 'WAIT_OPEN';
@@ -283,6 +306,30 @@ export function AttendanceVerificationFlow({
     });
   };
 
+  const handleReloadMediaPipe = async () => {
+    setReloadingModel(true);
+    setMediapipeError(null);
+    setModelReady(false);
+    try {
+      await reloadFaceLandmarker({ forceCpu: true });
+      setDelegateLabel(getFaceVisionStatus().delegate);
+      setErrorMessage(null);
+      setFailedStage(null);
+      if (stage === 'FAILED' && challengeId && sequenceRef.current.length > 0) {
+        setStage('LIVENESS');
+      }
+      setMediapipeReloadKey((k) => k + 1);
+    } catch (err) {
+      setMediapipeError(
+        err instanceof Error
+          ? `Could not reload MediaPipe: ${err.message}`
+          : 'Could not reload MediaPipe runtime.',
+      );
+    } finally {
+      setReloadingModel(false);
+    }
+  };
+
   // Challenge countdown timer
   useEffect(() => {
     if (stage !== 'LIVENESS' || !challengeExpiresAt) return;
@@ -309,10 +356,14 @@ export function AttendanceVerificationFlow({
 
   // Live Camera & MediaPipe Face Landmarker loop
   useEffect(() => {
-    if (stage !== 'LIVENESS') return;
+    if (stage !== 'LIVENESS' || !challengeId) return;
     let active = true;
+    let fallbackAttempted = false;
+    let recovering = false;
 
     const startCamera = async () => {
+      setModelReady(false);
+      setMediapipeError(null);
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
@@ -327,298 +378,365 @@ export function AttendanceVerificationFlow({
           videoRef.current.srcObject = stream;
           await videoRef.current.play();
         }
-        const landmarker = await getFaceLandmarker();
-        if (!active) return;
-        setModelReady(true);
-
-        if (!offscreenRef.current) {
-          offscreenRef.current = document.createElement('canvas');
-        }
-
-        const completeCurrentStep = (
-          challenge: LivenessChallengeType,
-          metrics: LivenessChallengeStepResult['metrics'],
-        ) => {
-          stepResultsRef.current.push({
-            challenge,
-            startedAt: stepStartRef.current,
-            completedAt: Date.now(),
-            metrics,
-          });
-          setCompletedBadge(`${CHALLENGE_LABELS[challenge].title} detected`);
-          window.setTimeout(() => setCompletedBadge(null), 1100);
-
-          const nextIdx = stepResultsRef.current.length;
-          if (nextIdx < sequence.length) {
-            stepStartRef.current = Date.now();
-            blinkPhaseRef.current = 'WAIT_OPEN';
-            earMinRef.current = 1;
-            earMaxRef.current = 0;
-            yawPeakRef.current = 0;
-            straightStableFramesRef.current = 0;
-            setActiveStepIdx(nextIdx);
-          } else if (!finishingLivenessRef.current) {
-            finishingLivenessRef.current = true;
-            void finalizeLivenessAndFaceMatch();
-          }
-        };
-
-        const finalizeLivenessAndFaceMatch = async () => {
-          setStage('VERIFYING');
-          const beaconStatus = beaconIsSimulated ? 'SIMULATED_PASSED' : 'PASSED';
-
-          try {
-            if (!videoRef.current || !offscreenRef.current) {
-              throw new Error('Camera feed interrupted during capture.');
-            }
-            const finalFrame = analyzeVideoFrame(
-              landmarker,
-              videoRef.current,
-              performance.now(),
-              offscreenRef.current,
-            );
-            if (finalFrame.faceCount !== 1 || !finalFrame.landmarks) {
-              throw new Error('Could not capture a clean frontal frame for face recognition.');
-            }
-            const liveEmbedding = extractBiometricEmbedding(
-              videoRef.current,
-              finalFrame.landmarks,
-              offscreenRef.current,
-            );
-
-            // Compute PAD scores
-            const qList = qualitySamplesRef.current;
-            const avgQ = qList.length ? qList.reduce((a, b) => a + b, 0) / qList.length : 0.6;
-
-            const yList = yawSamplesRef.current;
-            let yawVar = 0;
-            if (yList.length > 2) {
-              const meanY = yList.reduce((a, b) => a + b, 0) / yList.length;
-              yawVar = yList.reduce((a, y) => a + (y - meanY) ** 2, 0) / yList.length;
-            }
-            const dList = depthSamplesRef.current;
-            const maxDepth = dList.length ? Math.max(...dList) : 0;
-
-            const livRes = await authFetch('/api/liveness/verify', {
-              method: 'POST',
-              body: JSON.stringify({
-                challengeId,
-                studentId: student.id,
-                sessionId: session.id,
-                classroomId: session.classroomId,
-                stepResults: stepResultsRef.current,
-                maxFacesDetected: maxFacesRef.current,
-                averageQualityScore: Number(avgQ.toFixed(3)),
-                temporalMotionScore: Number(yawVar.toFixed(4)),
-                depthParallaxScore: Number(maxDepth.toFixed(4)),
-              }),
-            });
-            const livJson = (await livRes.json()) as {
-              verified?: boolean;
-              livenessToken?: string;
-              error?: string;
-              failedStage?: string;
-            };
-            if (!livRes.ok || !livJson.verified || !livJson.livenessToken) {
-              await logFailure(
-                beaconStatus,
-                'FAILED',
-                'PENDING',
-                livJson.error || 'Liveness verification failed.',
-              );
-              setFailedStage(livJson.failedStage || 'LIVENESS_FAILED');
-              throw new Error(livJson.error || 'Liveness verification failed.');
-            }
-
-            // Step 8: Fetch only this student's registered encrypted template (1:1 verification)
-            const storedTemplate = await getStudentFaceEmbedding(student.id);
-            if (!storedTemplate || storedTemplate.enrollmentStatus !== 'ENROLLED') {
-              await logFailure(
-                beaconStatus,
-                'PASSED',
-                'FAILED',
-                'Student has not completed biometric face enrollment.',
-              );
-              setFailedStage('NOT_ENROLLED');
-              throw new Error('Biometric template not found. Complete biometric enrollment first.');
-            }
-
-            const faceRes = await authFetch('/api/face/verify', {
-              method: 'POST',
-              body: JSON.stringify({
-                studentId: student.id,
-                session: {
-                  id: session.id,
-                  classroomId: session.classroomId,
-                  sessionDate: session.sessionDate,
-                  startTime: session.startTime,
-                  endTime: session.endTime,
-                  status: session.status,
-                },
-                livenessToken: livJson.livenessToken,
-                liveEmbedding,
-                storedTemplate: {
-                  encryptedEmbedding: storedTemplate.encryptedEmbedding,
-                  iv: storedTemplate.iv,
-                  authTag: storedTemplate.authTag,
-                  modelVersion: storedTemplate.modelVersion,
-                },
-              }),
-            });
-            const faceJson = (await faceRes.json()) as {
-              verified?: boolean;
-              similarityScore?: number;
-              threshold?: number;
-              modelVersion?: string;
-              verifiedAt?: string;
-              verificationReceipt?: string;
-              error?: string;
-              failedStage?: string;
-            };
-
-            if (!faceRes.ok || !faceJson.verified || !faceJson.verificationReceipt) {
-              await logFailure(
-                beaconStatus,
-                'PASSED',
-                'FAILED',
-                faceJson.error || 'Face recognition match failed.',
-                faceJson.similarityScore,
-              );
-              setFailedStage(faceJson.failedStage || 'FACE_MISMATCH');
-              throw new Error(faceJson.error || 'Face verification failed.');
-            }
-
-            // Step 10: Persist verified PRESENT attendance record + log
-            await markVerifiedAttendanceRecord({
-              studentId: student.id,
-              uid,
-              sessionId: session.id,
-              classId: session.classId,
-              subjectId: session.subjectId,
-              verificationReceipt: faceJson.verificationReceipt,
-            });
-
-            await createVerificationLog({
-              studentId: student.id,
-              uid,
-              sessionId: session.id,
-              beaconStatus,
-              livenessStatus: 'PASSED',
-              faceMatchStatus: 'PASSED',
-              similarityScore: faceJson.similarityScore,
-            });
-
-            setMatchResult({
-              similarityScore: faceJson.similarityScore || 0,
-              threshold: faceJson.threshold || 0.78,
-              modelVersion: faceJson.modelVersion || 'mediapipe-arcface-hybrid-v1.0',
-              verifiedAt: faceJson.verifiedAt || new Date().toISOString(),
-            });
-
-            await onMarked();
-            setStage('SUCCESS');
-          } catch (err) {
-            setErrorMessage(err instanceof Error ? err.message : 'Verification failed.');
-            setStage('FAILED');
-          }
-        };
-
-        const tick = () => {
-          if (!active || finishingLivenessRef.current) return;
-          const video = videoRef.current;
-          if (video && video.readyState >= 2 && offscreenRef.current) {
-            const res = analyzeVideoFrame(
-              landmarker,
-              video,
-              performance.now(),
-              offscreenRef.current,
-            );
-            setAnalysis(res);
-            if (overlayRef.current) {
-              drawFaceLandmarksOverlay(
-                overlayRef.current,
-                video,
-                res.landmarks,
-                res.faceCount === 1 && res.alignedInOval,
-              );
-            }
-
-            if (res.faceCount > 1) {
-              maxFacesRef.current = res.faceCount;
-              setFailedStage('MULTIPLE_FACES');
-              setErrorMessage('Multiple faces detected. Only one student may appear in frame.');
-              void logFailure(
-                beaconIsSimulated ? 'SIMULATED_PASSED' : 'PASSED',
-                'FAILED',
-                'PENDING',
-                'Multiple faces detected in frame.',
-              );
-              setStage('FAILED');
-              return;
-            }
-
-            if (res.faceCount === 1) {
-              qualitySamplesRef.current.push(res.qualityScore);
-              yawSamplesRef.current.push(res.yaw);
-              depthSamplesRef.current.push(res.depthParallaxRatio);
-
-              const currentChallenge = sequence[stepResultsRef.current.length];
-              if (currentChallenge && res.alignedInOval && res.lightingStatus === 'GOOD') {
-                if (currentChallenge === 'BLINK_EYES') {
-                  earMinRef.current = Math.min(earMinRef.current, res.ear);
-                  earMaxRef.current = Math.max(earMaxRef.current, res.ear);
-                  const isClosed = res.ear < 0.21 || res.blinkScore > 0.45;
-                  const isOpen = res.ear >= 0.23 && res.blinkScore < 0.28;
-
-                  if (blinkPhaseRef.current === 'WAIT_OPEN' && isOpen) {
-                    blinkPhaseRef.current = 'WAIT_CLOSE';
-                  } else if (blinkPhaseRef.current === 'WAIT_CLOSE' && isClosed) {
-                    blinkPhaseRef.current = 'WAIT_REOPEN';
-                  } else if (blinkPhaseRef.current === 'WAIT_REOPEN' && isOpen) {
-                    completeCurrentStep('BLINK_EYES', {
-                      earMin: Math.min(earMinRef.current, 0.19),
-                      earMax: Math.max(earMaxRef.current, 0.28),
-                    });
-                  }
-                } else if (currentChallenge === 'TURN_LEFT') {
-                  if (res.yaw < yawPeakRef.current) {
-                    yawPeakRef.current = res.yaw;
-                  }
-                  if (res.yaw <= -0.17) {
-                    completeCurrentStep('TURN_LEFT', { yawPeak: yawPeakRef.current });
-                  }
-                } else if (currentChallenge === 'TURN_RIGHT') {
-                  if (res.yaw > yawPeakRef.current) {
-                    yawPeakRef.current = res.yaw;
-                  }
-                  if (res.yaw >= 0.17) {
-                    completeCurrentStep('TURN_RIGHT', { yawPeak: yawPeakRef.current });
-                  }
-                } else if (currentChallenge === 'LOOK_STRAIGHT') {
-                  if (Math.abs(res.yaw) <= 0.1) {
-                    straightStableFramesRef.current += 1;
-                    if (straightStableFramesRef.current >= 8) {
-                      completeCurrentStep('LOOK_STRAIGHT', { yawPeak: res.yaw });
-                    }
-                  } else {
-                    straightStableFramesRef.current = 0;
-                  }
-                }
-              }
-            }
-          }
-          rafRef.current = requestAnimationFrame(tick);
-        };
-
-        rafRef.current = requestAnimationFrame(tick);
       } catch (err) {
+        if (!active) return;
+        setFailedStage('CAMERA_UNAVAILABLE');
         setErrorMessage(
           err instanceof Error
             ? `Camera permission denied or unavailable: ${err.message}`
             : 'Camera access is required for facial liveness verification.',
         );
         setStage('FAILED');
+        return;
       }
+
+      let activeLandmarker: Awaited<ReturnType<typeof getFaceLandmarker>>;
+      try {
+        activeLandmarker = await getFaceLandmarker();
+        if (!active) return;
+        setDelegateLabel(getFaceVisionStatus().delegate);
+        setModelReady(true);
+      } catch (err) {
+        if (!active) return;
+        setMediapipeError(
+          err instanceof Error
+            ? `MediaPipe failed to initialize: ${err.message}`
+            : 'MediaPipe Face Landmarker failed to load. Click Reload MediaPipe.',
+        );
+        return;
+      }
+
+      if (!offscreenRef.current) {
+        offscreenRef.current = document.createElement('canvas');
+      }
+
+      const completeCurrentStep = (
+        challenge: LivenessChallengeType,
+        metrics: LivenessChallengeStepResult['metrics'],
+      ) => {
+        const activeSequence = sequenceRef.current;
+        stepResultsRef.current.push({
+          challenge,
+          startedAt: stepStartRef.current,
+          completedAt: Date.now(),
+          metrics,
+        });
+        setCompletedBadge(`${CHALLENGE_LABELS[challenge].title} detected`);
+        window.setTimeout(() => setCompletedBadge(null), 1100);
+
+        const nextIdx = stepResultsRef.current.length;
+        if (nextIdx < activeSequence.length) {
+          stepStartRef.current = Date.now();
+          blinkPhaseRef.current = 'WAIT_OPEN';
+          earMinRef.current = 1;
+          earMaxRef.current = 0;
+          yawPeakRef.current = 0;
+          straightStableFramesRef.current = 0;
+          setActiveStepIdx(nextIdx);
+        } else if (!finishingLivenessRef.current) {
+          finishingLivenessRef.current = true;
+          void finalizeLivenessAndFaceMatch();
+        }
+      };
+
+      const finalizeLivenessAndFaceMatch = async () => {
+        const activeSession = sessionRef.current;
+        const currentStudentId = studentIdRef.current;
+        const currentUid = uidRef.current;
+        const beaconStatus = beaconIsSimulatedRef.current ? 'SIMULATED_PASSED' : 'PASSED';
+
+        setStage('VERIFYING');
+
+        try {
+          if (!videoRef.current || !offscreenRef.current) {
+            throw new Error('Camera feed interrupted during capture.');
+          }
+          const finalFrame = analyzeVideoFrame(
+            activeLandmarker,
+            videoRef.current,
+            performance.now(),
+            offscreenRef.current,
+          );
+          if (finalFrame.faceCount !== 1 || !finalFrame.landmarks) {
+            throw new Error('Could not capture a clean frontal frame for face recognition.');
+          }
+          const liveEmbedding = extractBiometricEmbedding(
+            videoRef.current,
+            finalFrame.landmarks,
+            offscreenRef.current,
+          );
+
+          // Compute PAD scores
+          const qList = qualitySamplesRef.current;
+          const avgQ = qList.length ? qList.reduce((a, b) => a + b, 0) / qList.length : 0.6;
+
+          const yList = yawSamplesRef.current;
+          let yawVar = 0;
+          if (yList.length > 2) {
+            const meanY = yList.reduce((a, b) => a + b, 0) / yList.length;
+            yawVar = yList.reduce((a, y) => a + (y - meanY) ** 2, 0) / yList.length;
+          }
+          const dList = depthSamplesRef.current;
+          const maxDepth = dList.length ? Math.max(...dList) : 0;
+
+          const livRes = await authFetch('/api/liveness/verify', {
+            method: 'POST',
+            body: JSON.stringify({
+              challengeId,
+              studentId: currentStudentId,
+              sessionId: activeSession.id,
+              classroomId: activeSession.classroomId,
+              stepResults: stepResultsRef.current,
+              maxFacesDetected: maxFacesRef.current,
+              averageQualityScore: Number(avgQ.toFixed(3)),
+              temporalMotionScore: Number(yawVar.toFixed(4)),
+              depthParallaxScore: Number(maxDepth.toFixed(4)),
+            }),
+          });
+          const livJson = (await livRes.json()) as {
+            verified?: boolean;
+            livenessToken?: string;
+            error?: string;
+            failedStage?: string;
+          };
+          if (!livRes.ok || !livJson.verified || !livJson.livenessToken) {
+            await logFailure(
+              beaconStatus,
+              'FAILED',
+              'PENDING',
+              livJson.error || 'Liveness verification failed.',
+            );
+            setFailedStage(livJson.failedStage || 'LIVENESS_FAILED');
+            throw new Error(livJson.error || 'Liveness verification failed.');
+          }
+
+          // Step 8: Fetch only this student's registered encrypted template (1:1 verification)
+          const storedTemplate = await getStudentFaceEmbedding(currentStudentId);
+          if (!storedTemplate || storedTemplate.enrollmentStatus !== 'ENROLLED') {
+            await logFailure(
+              beaconStatus,
+              'PASSED',
+              'FAILED',
+              'Student has not completed biometric face enrollment.',
+            );
+            setFailedStage('NOT_ENROLLED');
+            throw new Error('Biometric template not found. Complete biometric enrollment first.');
+          }
+
+          const faceRes = await authFetch('/api/face/verify', {
+            method: 'POST',
+            body: JSON.stringify({
+              studentId: currentStudentId,
+              session: {
+                id: activeSession.id,
+                classroomId: activeSession.classroomId,
+                sessionDate: activeSession.sessionDate,
+                startTime: activeSession.startTime,
+                endTime: activeSession.endTime,
+                status: activeSession.status,
+              },
+              livenessToken: livJson.livenessToken,
+              liveEmbedding,
+              storedTemplate: {
+                encryptedEmbedding: storedTemplate.encryptedEmbedding,
+                iv: storedTemplate.iv,
+                authTag: storedTemplate.authTag,
+                modelVersion: storedTemplate.modelVersion,
+              },
+            }),
+          });
+          const faceJson = (await faceRes.json()) as {
+            verified?: boolean;
+            similarityScore?: number;
+            threshold?: number;
+            modelVersion?: string;
+            verifiedAt?: string;
+            verificationReceipt?: string;
+            error?: string;
+            failedStage?: string;
+          };
+
+          if (!faceRes.ok || !faceJson.verified || !faceJson.verificationReceipt) {
+            await logFailure(
+              beaconStatus,
+              'PASSED',
+              'FAILED',
+              faceJson.error || 'Face recognition match failed.',
+              faceJson.similarityScore,
+            );
+            setFailedStage(faceJson.failedStage || 'FACE_MISMATCH');
+            throw new Error(faceJson.error || 'Face verification failed.');
+          }
+
+          // Step 10: Persist verified PRESENT attendance record + log
+          await markVerifiedAttendanceRecord({
+            studentId: currentStudentId,
+            uid: currentUid,
+            sessionId: activeSession.id,
+            classId: activeSession.classId,
+            subjectId: activeSession.subjectId,
+            verificationReceipt: faceJson.verificationReceipt,
+          });
+
+          await createVerificationLog({
+            studentId: currentStudentId,
+            uid: currentUid,
+            sessionId: activeSession.id,
+            beaconStatus,
+            livenessStatus: 'PASSED',
+            faceMatchStatus: 'PASSED',
+            similarityScore: faceJson.similarityScore,
+          });
+
+          setMatchResult({
+            similarityScore: faceJson.similarityScore || 0,
+            threshold: faceJson.threshold || 0.78,
+            modelVersion: faceJson.modelVersion || 'mediapipe-arcface-hybrid-v1.0',
+            verifiedAt: faceJson.verifiedAt || new Date().toISOString(),
+          });
+
+          await onMarkedRef.current();
+          setStage('SUCCESS');
+        } catch (err) {
+          setErrorMessage(err instanceof Error ? err.message : 'Verification failed.');
+          setStage('FAILED');
+        }
+      };
+
+      const tick = () => {
+        if (!active || finishingLivenessRef.current) return;
+        if (recovering) {
+          rafRef.current = requestAnimationFrame(tick);
+          return;
+        }
+        const video = videoRef.current;
+        if (
+          video &&
+          video.readyState >= 2 &&
+          video.videoWidth > 0 &&
+          video.videoHeight > 0 &&
+          offscreenRef.current
+        ) {
+          let res: FaceAnalysisResult;
+          try {
+            res = analyzeVideoFrame(
+              activeLandmarker,
+              video,
+              performance.now(),
+              offscreenRef.current,
+            );
+          } catch (frameErr) {
+            if (!fallbackAttempted) {
+              fallbackAttempted = true;
+              recovering = true;
+              setModelReady(false);
+              void reloadFaceLandmarker({ forceCpu: true })
+                .then((cpuLandmarker) => {
+                  if (!active) return;
+                  activeLandmarker = cpuLandmarker;
+                  setDelegateLabel(getFaceVisionStatus().delegate);
+                  setModelReady(true);
+                  setMediapipeError(null);
+                  recovering = false;
+                })
+                .catch((reloadErr) => {
+                  if (!active) return;
+                  recovering = false;
+                  setMediapipeError(
+                    reloadErr instanceof Error
+                      ? `MediaPipe frame tracking error: ${reloadErr.message}`
+                      : 'MediaPipe frame tracking failed. Click Reload MediaPipe.',
+                  );
+                });
+              rafRef.current = requestAnimationFrame(tick);
+              return;
+            }
+            setMediapipeError(
+              frameErr instanceof Error
+                ? `MediaPipe frame tracking error: ${frameErr.message}`
+                : 'MediaPipe frame tracking stopped unexpectedly.',
+            );
+            return;
+          }
+
+          setAnalysis(res);
+          if (overlayRef.current) {
+            drawFaceLandmarksOverlay(
+              overlayRef.current,
+              video,
+              res.landmarks,
+              res.faceCount === 1 && res.alignedInOval,
+            );
+          }
+
+          if (res.faceCount > 1) {
+            maxFacesRef.current = res.faceCount;
+            setFailedStage('MULTIPLE_FACES');
+            setErrorMessage('Multiple faces detected. Only one student may appear in frame.');
+            void logFailure(
+              beaconIsSimulatedRef.current ? 'SIMULATED_PASSED' : 'PASSED',
+              'FAILED',
+              'PENDING',
+              'Multiple faces detected in frame.',
+            );
+            setStage('FAILED');
+            return;
+          }
+
+          if (res.faceCount === 1) {
+            qualitySamplesRef.current.push(res.qualityScore);
+            yawSamplesRef.current.push(res.yaw);
+            depthSamplesRef.current.push(res.depthParallaxRatio);
+
+            const currentChallenge = sequenceRef.current[stepResultsRef.current.length];
+            if (currentChallenge && res.alignedInOval && res.lightingStatus === 'GOOD') {
+              if (currentChallenge === 'BLINK_EYES') {
+                earMinRef.current = Math.min(earMinRef.current, res.ear);
+                earMaxRef.current = Math.max(earMaxRef.current, res.ear);
+                const isClosed = res.ear < 0.21 || res.blinkScore > 0.45;
+                const isOpen = res.ear >= 0.23 && res.blinkScore < 0.28;
+
+                if (blinkPhaseRef.current === 'WAIT_OPEN' && isOpen) {
+                  blinkPhaseRef.current = 'WAIT_CLOSE';
+                } else if (blinkPhaseRef.current === 'WAIT_CLOSE' && isClosed) {
+                  blinkPhaseRef.current = 'WAIT_REOPEN';
+                } else if (blinkPhaseRef.current === 'WAIT_REOPEN' && isOpen) {
+                  completeCurrentStep('BLINK_EYES', {
+                    earMin: Math.min(earMinRef.current, 0.19),
+                    earMax: Math.max(earMaxRef.current, 0.28),
+                  });
+                }
+              } else if (currentChallenge === 'TURN_LEFT') {
+                if (res.yaw < yawPeakRef.current) {
+                  yawPeakRef.current = res.yaw;
+                }
+                if (res.yaw <= -0.17) {
+                  completeCurrentStep('TURN_LEFT', { yawPeak: yawPeakRef.current });
+                }
+              } else if (currentChallenge === 'TURN_RIGHT') {
+                if (res.yaw > yawPeakRef.current) {
+                  yawPeakRef.current = res.yaw;
+                }
+                if (res.yaw >= 0.17) {
+                  completeCurrentStep('TURN_RIGHT', { yawPeak: yawPeakRef.current });
+                }
+              } else if (currentChallenge === 'LOOK_STRAIGHT') {
+                if (Math.abs(res.yaw) <= 0.1) {
+                  straightStableFramesRef.current += 1;
+                  if (straightStableFramesRef.current >= 8) {
+                    completeCurrentStep('LOOK_STRAIGHT', { yawPeak: res.yaw });
+                  }
+                } else {
+                  straightStableFramesRef.current = 0;
+                }
+              }
+            }
+          }
+        }
+        rafRef.current = requestAnimationFrame(tick);
+      };
+
+      rafRef.current = requestAnimationFrame(tick);
     };
 
     void startCamera();
@@ -628,9 +746,10 @@ export function AttendanceVerificationFlow({
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
       }
     };
-  }, [stage, sequence, challengeId, beaconIsSimulated, student.id, uid, session, onMarked]);
+  }, [stage, challengeId, mediapipeReloadKey]);
 
   const currentChallenge = sequence[activeStepIdx];
 
@@ -797,7 +916,7 @@ export function AttendanceVerificationFlow({
 
         {stage === 'LIVENESS' && (
           <div className="space-y-4">
-            <div className="flex items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs text-slate-300">
                 <span className="font-medium text-blue-300">
                   Challenge {activeStepIdx + 1} of {sequence.length}
@@ -807,15 +926,43 @@ export function AttendanceVerificationFlow({
                   {secondsLeft}s remaining
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={() => setMuted((m) => !m)}
-                className="min-h-[40px] px-3 rounded-lg border border-slate-700 text-slate-300 hover:text-white text-xs flex items-center gap-1.5"
-              >
-                {muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
-                {muted ? 'Muted' : 'Voice On'}
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={reloadingModel}
+                  onClick={() => void handleReloadMediaPipe()}
+                  className="min-h-[36px] px-2.5 rounded-lg border border-blue-500/40 bg-blue-500/10 hover:bg-blue-500/20 disabled:opacity-50 text-blue-200 text-xs flex items-center gap-1.5"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${reloadingModel ? 'animate-spin' : ''}`} />
+                  {reloadingModel ? 'Reloading...' : 'Reload MediaPipe'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMuted((m) => !m)}
+                  className="min-h-[36px] px-3 rounded-lg border border-slate-700 text-slate-300 hover:text-white text-xs flex items-center gap-1.5"
+                >
+                  {muted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                  {muted ? 'Muted' : 'Voice On'}
+                </button>
+              </div>
             </div>
+
+            {mediapipeError && (
+              <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{mediapipeError}</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={reloadingModel}
+                  onClick={() => void handleReloadMediaPipe()}
+                  className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-100 font-medium shrink-0 self-start sm:self-auto"
+                >
+                  Reload MediaPipe (CPU Mode)
+                </button>
+              </div>
+            )}
 
             <div className="relative rounded-2xl overflow-hidden bg-black aspect-[4/3] border border-slate-800">
               <video
@@ -841,7 +988,7 @@ export function AttendanceVerificationFlow({
               {modelReady && (
                 <div className="pointer-events-none absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between text-[10px] font-mono">
                   <span className="px-2 py-1 rounded-md bg-black/65 text-emerald-300 border border-emerald-500/30">
-                    LIVE · {analysis?.landmarks ? '468 LANDMARKS' : 'SCANNING'}
+                    LIVE · {analysis?.landmarks ? '468 LANDMARKS' : 'SCANNING'} · {delegateLabel}
                   </span>
                   <span className="px-2 py-1 rounded-md bg-black/65 text-slate-200 border border-slate-700">
                     EAR {(analysis?.ear ?? 0).toFixed(2)} · DEPTH {(analysis?.depthParallaxRatio ?? 0).toFixed(2)}
@@ -856,7 +1003,7 @@ export function AttendanceVerificationFlow({
                 </div>
               )}
 
-              {!modelReady && (
+              {!modelReady && !mediapipeError && (
                 <div className="absolute inset-0 bg-[#070D1A]/85 flex flex-col items-center justify-center gap-2 text-xs text-slate-300">
                   <Loader2 className="w-6 h-6 animate-spin text-blue-400" />
                   <span>Starting MediaPipe Active Liveness...</span>
@@ -974,13 +1121,22 @@ export function AttendanceVerificationFlow({
                 {errorMessage || 'Verification did not meet security thresholds.'}
               </p>
             </div>
-            <div className="flex gap-3">
+            <div className="flex flex-wrap gap-3">
               <button
                 type="button"
                 onClick={onClose}
                 className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-700 text-slate-300 hover:bg-slate-800 text-sm font-medium"
               >
                 Close
+              </button>
+              <button
+                type="button"
+                disabled={reloadingModel}
+                onClick={() => void handleReloadMediaPipe()}
+                className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl border border-blue-500/40 bg-blue-500/10 hover:bg-blue-500/20 text-blue-200 text-sm font-medium flex items-center justify-center gap-1.5"
+              >
+                <RefreshCw className={`w-4 h-4 ${reloadingModel ? 'animate-spin' : ''}`} />
+                Reload MediaPipe
               </button>
               <button
                 type="button"

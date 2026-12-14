@@ -4,6 +4,7 @@ import {
   Camera,
   CheckCircle2,
   Loader2,
+  RefreshCw,
   ScanFace,
   Square,
 } from 'lucide-react';
@@ -12,6 +13,8 @@ import {
   drawFaceLandmarksOverlay,
   extractBiometricEmbedding,
   getFaceLandmarker,
+  getFaceVisionStatus,
+  reloadFaceLandmarker,
   type FaceAnalysisResult,
 } from '../services/faceVision';
 
@@ -28,6 +31,9 @@ export function LiveFaceCapturePreview({
 }: Props) {
   const [cameraActive, setCameraActive] = useState(false);
   const [modelReady, setModelReady] = useState(false);
+  const [reloadingModel, setReloadingModel] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [delegateLabel, setDelegateLabel] = useState<'GPU' | 'CPU'>('GPU');
   const [error, setError] = useState<string | null>(null);
   const [analysis, setAnalysis] = useState<FaceAnalysisResult | null>(null);
   const [snapshotStatus, setSnapshotStatus] = useState<string | null>(null);
@@ -41,6 +47,8 @@ export function LiveFaceCapturePreview({
   useEffect(() => {
     if (!cameraActive) return;
     let mounted = true;
+    let fallbackAttempted = false;
+    let recovering = false;
 
     const start = async () => {
       setError(null);
@@ -60,20 +68,54 @@ export function LiveFaceCapturePreview({
           videoRef.current.srcObject = stream;
           await videoRef.current.play();
         }
-        const landmarker = await getFaceLandmarker();
+      } catch (err) {
         if (!mounted) return;
+        setError(
+          err instanceof Error
+            ? `Camera unavailable: ${err.message}`
+            : 'Camera permission denied. Allow camera access in browser settings.',
+        );
+        setCameraActive(false);
+        return;
+      }
+
+      let activeLandmarker: Awaited<ReturnType<typeof getFaceLandmarker>>;
+      try {
+        activeLandmarker = await getFaceLandmarker();
+        if (!mounted) return;
+        setDelegateLabel(getFaceVisionStatus().delegate);
         setModelReady(true);
+      } catch (err) {
+        if (!mounted) return;
+        setError(
+          err instanceof Error
+            ? `MediaPipe initialization failed: ${err.message}`
+            : 'MediaPipe Face Landmarker failed to load. Click Reload MediaPipe to retry.',
+        );
+        return;
+      }
 
-        if (!offscreenRef.current) {
-          offscreenRef.current = document.createElement('canvas');
+      if (!offscreenRef.current) {
+        offscreenRef.current = document.createElement('canvas');
+      }
+
+      const loop = () => {
+        if (!mounted) return;
+        if (recovering) {
+          rafRef.current = requestAnimationFrame(loop);
+          return;
         }
-
-        const loop = () => {
-          if (!mounted) return;
-          const video = videoRef.current;
-          if (video && video.readyState >= 2 && offscreenRef.current) {
+        const video = videoRef.current;
+        if (
+          video &&
+          video.readyState >= 2 &&
+          video.videoWidth > 0 &&
+          video.videoHeight > 0 &&
+          offscreenRef.current
+        ) {
+          try {
             const res = analyzeVideoFrame(
-              landmarker,
+              activeLandmarker,
               video,
               performance.now(),
               offscreenRef.current,
@@ -87,18 +129,42 @@ export function LiveFaceCapturePreview({
                 res.faceCount === 1 && res.alignedInOval,
               );
             }
+          } catch (frameErr) {
+            if (!fallbackAttempted) {
+              fallbackAttempted = true;
+              recovering = true;
+              setModelReady(false);
+              void reloadFaceLandmarker({ forceCpu: true })
+                .then((cpuLandmarker) => {
+                  if (!mounted) return;
+                  activeLandmarker = cpuLandmarker;
+                  setDelegateLabel(getFaceVisionStatus().delegate);
+                  setModelReady(true);
+                  setError(null);
+                  recovering = false;
+                })
+                .catch((reloadErr) => {
+                  if (!mounted) return;
+                  recovering = false;
+                  setError(
+                    reloadErr instanceof Error
+                      ? `MediaPipe frame tracking failed: ${reloadErr.message}`
+                      : 'MediaPipe frame tracking error. Click Reload MediaPipe.',
+                  );
+                });
+            } else {
+              setError(
+                frameErr instanceof Error
+                  ? `MediaPipe frame tracking error: ${frameErr.message}`
+                  : 'MediaPipe frame tracking stopped unexpectedly.',
+              );
+              return;
+            }
           }
-          rafRef.current = requestAnimationFrame(loop);
-        };
+        }
         rafRef.current = requestAnimationFrame(loop);
-      } catch (err) {
-        setError(
-          err instanceof Error
-            ? `Camera unavailable: ${err.message}`
-            : 'Camera permission denied. Allow camera access in browser settings.',
-        );
-        setCameraActive(false);
-      }
+      };
+      rafRef.current = requestAnimationFrame(loop);
     };
 
     void start();
@@ -111,7 +177,27 @@ export function LiveFaceCapturePreview({
         streamRef.current = null;
       }
     };
-  }, [cameraActive]);
+  }, [cameraActive, reloadKey]);
+
+  const handleReloadMediaPipe = async () => {
+    setReloadingModel(true);
+    setError(null);
+    setModelReady(false);
+    try {
+      await reloadFaceLandmarker({ forceCpu: Boolean(error) });
+      setDelegateLabel(getFaceVisionStatus().delegate);
+      setCameraActive(true);
+      setReloadKey((k) => k + 1);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? `Could not reload MediaPipe: ${err.message}`
+          : 'Could not reload MediaPipe runtime.',
+      );
+    } finally {
+      setReloadingModel(false);
+    }
+  };
 
   const handleCaptureFeatureTest = () => {
     if (!videoRef.current || !analysis?.landmarks || !offscreenRef.current) return;
@@ -138,7 +224,7 @@ export function LiveFaceCapturePreview({
           </p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           {!cameraActive ? (
             <button
               type="button"
@@ -154,6 +240,7 @@ export function LiveFaceCapturePreview({
               onClick={() => {
                 setCameraActive(false);
                 setAnalysis(null);
+                setError(null);
               }}
               className="min-h-[40px] px-4 py-2 rounded-xl border border-rose-500/40 text-rose-300 hover:bg-rose-500/10 text-xs font-semibold flex items-center gap-1.5 transition-colors"
             >
@@ -161,6 +248,15 @@ export function LiveFaceCapturePreview({
               Stop Camera
             </button>
           )}
+          <button
+            type="button"
+            disabled={reloadingModel}
+            onClick={() => void handleReloadMediaPipe()}
+            className="min-h-[40px] px-3.5 py-2 rounded-xl border border-blue-500/40 bg-blue-500/10 hover:bg-blue-500/20 disabled:opacity-50 text-blue-200 text-xs font-medium flex items-center gap-1.5 transition-colors"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${reloadingModel ? 'animate-spin' : ''}`} />
+            {reloadingModel ? 'Reloading...' : 'Reload MediaPipe'}
+          </button>
           <button
             type="button"
             onClick={() => {
@@ -175,9 +271,19 @@ export function LiveFaceCapturePreview({
       </div>
 
       {error && (
-        <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-200 flex items-start gap-2">
-          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-          <span>{error}</span>
+        <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{error}</span>
+          </div>
+          <button
+            type="button"
+            disabled={reloadingModel}
+            onClick={() => void handleReloadMediaPipe()}
+            className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-100 font-medium shrink-0 self-start sm:self-auto"
+          >
+            Reload MediaPipe (CPU Mode)
+          </button>
         </div>
       )}
 
@@ -207,7 +313,7 @@ export function LiveFaceCapturePreview({
             {modelReady && (
               <div className="pointer-events-none absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between text-[10px] font-mono">
                 <span className="px-2 py-1 rounded-md bg-black/65 text-emerald-300 border border-emerald-500/30">
-                  LIVE · {analysis?.landmarks ? '468 LANDMARKS' : 'SCANNING'}
+                  LIVE · {analysis?.landmarks ? '468 LANDMARKS' : 'SCANNING'} · {delegateLabel}
                 </span>
                 <span className="px-2 py-1 rounded-md bg-black/65 text-slate-200 border border-slate-700">
                   YAW {((analysis?.yaw ?? 0) * 57.3).toFixed(0)}°
@@ -215,7 +321,7 @@ export function LiveFaceCapturePreview({
               </div>
             )}
 
-            {!modelReady && (
+            {!modelReady && !error && (
               <div className="absolute inset-0 bg-[#070D1A]/85 flex flex-col items-center justify-center gap-2 text-xs text-slate-300">
                 <Loader2 className="w-6 h-6 animate-spin text-blue-400" />
                 <span>Initializing MediaPipe Face Landmarker...</span>

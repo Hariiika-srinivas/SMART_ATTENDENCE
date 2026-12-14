@@ -7,6 +7,7 @@ import {
   X,
   AlertTriangle,
   Loader2,
+  RefreshCw,
 } from 'lucide-react';
 import { authFetch } from '../lib/firebase';
 import {
@@ -15,6 +16,8 @@ import {
   drawFaceLandmarksOverlay,
   extractBiometricEmbedding,
   getFaceLandmarker,
+  getFaceVisionStatus,
+  reloadFaceLandmarker,
   type FaceAnalysisResult,
 } from '../services/faceVision';
 import {
@@ -65,6 +68,9 @@ export function BiometricEnrollmentModal({
   const [analysis, setAnalysis] = useState<FaceAnalysisResult | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [modelReady, setModelReady] = useState(false);
+  const [reloadingModel, setReloadingModel] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [delegateLabel, setDelegateLabel] = useState<'GPU' | 'CPU'>('GPU');
   const [busy, setBusy] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -76,9 +82,12 @@ export function BiometricEnrollmentModal({
   useEffect(() => {
     if (step !== 'CAPTURE') return;
     let active = true;
+    let fallbackAttempted = false;
+    let recovering = false;
 
     const init = async () => {
       setCameraError(null);
+      setModelReady(false);
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
@@ -93,21 +102,53 @@ export function BiometricEnrollmentModal({
           videoRef.current.srcObject = stream;
           await videoRef.current.play();
         }
-
-        const landmarker = await getFaceLandmarker();
+      } catch (err) {
         if (!active) return;
+        setCameraError(
+          err instanceof Error
+            ? `Camera access unavailable: ${err.message}`
+            : 'Camera permission denied. Allow front camera access in browser settings.',
+        );
+        return;
+      }
+
+      let activeLandmarker: Awaited<ReturnType<typeof getFaceLandmarker>>;
+      try {
+        activeLandmarker = await getFaceLandmarker();
+        if (!active) return;
+        setDelegateLabel(getFaceVisionStatus().delegate);
         setModelReady(true);
+      } catch (err) {
+        if (!active) return;
+        setCameraError(
+          err instanceof Error
+            ? `MediaPipe Face Landmarker failed: ${err.message}`
+            : 'MediaPipe Face Landmarker could not load. Click Reload MediaPipe to retry.',
+        );
+        return;
+      }
 
-        if (!offscreenRef.current) {
-          offscreenRef.current = document.createElement('canvas');
+      if (!offscreenRef.current) {
+        offscreenRef.current = document.createElement('canvas');
+      }
+
+      const loop = () => {
+        if (!active) return;
+        if (recovering) {
+          rafRef.current = requestAnimationFrame(loop);
+          return;
         }
-
-        const loop = () => {
-          if (!active) return;
-          const video = videoRef.current;
-          if (video && video.readyState >= 2 && offscreenRef.current) {
+        const video = videoRef.current;
+        if (
+          video &&
+          video.readyState >= 2 &&
+          video.videoWidth > 0 &&
+          video.videoHeight > 0 &&
+          offscreenRef.current
+        ) {
+          try {
             const res = analyzeVideoFrame(
-              landmarker,
+              activeLandmarker,
               video,
               performance.now(),
               offscreenRef.current,
@@ -121,17 +162,42 @@ export function BiometricEnrollmentModal({
                 res.faceCount === 1 && res.alignedInOval,
               );
             }
+          } catch (frameErr) {
+            if (!fallbackAttempted) {
+              fallbackAttempted = true;
+              recovering = true;
+              setModelReady(false);
+              void reloadFaceLandmarker({ forceCpu: true })
+                .then((cpuLandmarker) => {
+                  if (!active) return;
+                  activeLandmarker = cpuLandmarker;
+                  setDelegateLabel(getFaceVisionStatus().delegate);
+                  setModelReady(true);
+                  setCameraError(null);
+                  recovering = false;
+                })
+                .catch((reloadErr) => {
+                  if (!active) return;
+                  recovering = false;
+                  setCameraError(
+                    reloadErr instanceof Error
+                      ? `MediaPipe tracking error: ${reloadErr.message}`
+                      : 'MediaPipe tracking error. Click Reload MediaPipe.',
+                  );
+                });
+            } else {
+              setCameraError(
+                frameErr instanceof Error
+                  ? `MediaPipe tracking error: ${frameErr.message}`
+                  : 'MediaPipe tracking stopped unexpectedly.',
+              );
+              return;
+            }
           }
-          rafRef.current = requestAnimationFrame(loop);
-        };
+        }
         rafRef.current = requestAnimationFrame(loop);
-      } catch (err) {
-        setCameraError(
-          err instanceof Error
-            ? `Camera access unavailable: ${err.message}`
-            : 'Camera permission denied. Allow front camera access in browser settings.',
-        );
-      }
+      };
+      rafRef.current = requestAnimationFrame(loop);
     };
 
     void init();
@@ -141,9 +207,29 @@ export function BiometricEnrollmentModal({
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
       }
     };
-  }, [step]);
+  }, [step, reloadKey]);
+
+  const handleReloadMediaPipe = async () => {
+    setReloadingModel(true);
+    setCameraError(null);
+    setModelReady(false);
+    try {
+      await reloadFaceLandmarker({ forceCpu: Boolean(cameraError) });
+      setDelegateLabel(getFaceVisionStatus().delegate);
+      setReloadKey((k) => k + 1);
+    } catch (err) {
+      setCameraError(
+        err instanceof Error
+          ? `Could not reload MediaPipe: ${err.message}`
+          : 'Could not reload MediaPipe runtime.',
+      );
+    } finally {
+      setReloadingModel(false);
+    }
+  };
 
   const currentPrompt = ANGLE_PROMPTS[sampleIndex];
   const canCaptureSample =
@@ -321,11 +407,22 @@ export function BiometricEnrollmentModal({
 
         {step === 'CAPTURE' && (
           <div className="space-y-4">
-            <div className="flex items-center justify-between text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="font-medium text-blue-300">{currentPrompt.title}</span>
-              <span className="font-mono text-slate-400 tabular-nums">
-                {samples.length} / {ANGLE_PROMPTS.length} captured
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-slate-400 tabular-nums">
+                  {samples.length} / {ANGLE_PROMPTS.length} captured
+                </span>
+                <button
+                  type="button"
+                  disabled={reloadingModel}
+                  onClick={() => void handleReloadMediaPipe()}
+                  className="px-2.5 py-1 rounded-lg border border-blue-500/40 bg-blue-500/10 hover:bg-blue-500/20 disabled:opacity-50 text-blue-200 text-[11px] font-medium flex items-center gap-1"
+                >
+                  <RefreshCw className={`w-3 h-3 ${reloadingModel ? 'animate-spin' : ''}`} />
+                  {reloadingModel ? 'Reloading...' : 'Reload MediaPipe'}
+                </button>
+              </div>
             </div>
 
             <div className="relative rounded-2xl overflow-hidden bg-black aspect-[4/3] border border-slate-800">
@@ -353,7 +450,7 @@ export function BiometricEnrollmentModal({
               {modelReady && (
                 <div className="pointer-events-none absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between text-[10px] font-mono">
                   <span className="px-2 py-1 rounded-md bg-black/65 text-emerald-300 border border-emerald-500/30">
-                    LIVE · {analysis?.landmarks ? '468 LANDMARKS' : 'SCANNING'}
+                    LIVE · {analysis?.landmarks ? '468 LANDMARKS' : 'SCANNING'} · {delegateLabel}
                   </span>
                   <span className="px-2 py-1 rounded-md bg-black/65 text-slate-200 border border-slate-700">
                     YAW {((analysis?.yaw ?? 0) * 57.3).toFixed(0)}°
@@ -370,9 +467,19 @@ export function BiometricEnrollmentModal({
             </div>
 
             {cameraError ? (
-              <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-200 flex items-start gap-2">
-                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{cameraError}</span>
+              <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{cameraError}</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={reloadingModel}
+                  onClick={() => void handleReloadMediaPipe()}
+                  className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-100 font-medium shrink-0 self-start sm:self-auto"
+                >
+                  Reload MediaPipe (CPU Mode)
+                </button>
               </div>
             ) : (
               <div className="p-3 rounded-xl bg-[#15223D] border border-slate-800 space-y-1.5">

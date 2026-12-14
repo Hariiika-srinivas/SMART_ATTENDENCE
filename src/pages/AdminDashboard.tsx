@@ -62,6 +62,7 @@ import {
   registerStudentRecord,
   removeAdminRole,
   saveSecurityConfig,
+  setStudentPassword,
   toggleFacultyStatus,
   toggleStudentStatus,
   updateAdminStatus,
@@ -179,6 +180,7 @@ export function AdminDashboard() {
   const [stuUid, setStuUid] = useState('');
   const [stuPassword, setStuPassword] = useState('');
   const [editingStudent, setEditingStudent] = useState<StudentRecord | null>(null);
+  const [editStuPassword, setEditStuPassword] = useState('');
   const [enrollingStudent, setEnrollingStudent] = useState<StudentRecord | null>(null);
   const [linkingFaculty, setLinkingFaculty] = useState<FacultyMember | null>(null);
   const [facultyUidInput, setFacultyUidInput] = useState('');
@@ -1597,21 +1599,32 @@ export function AdminDashboard() {
                               </button>
                               <button
                                 type="button"
-                                onClick={() => setEditingStudent(stu)}
+                                onClick={() => {
+                                  setEditingStudent(stu);
+                                  setEditStuPassword('');
+                                }}
                                 className="px-2.5 py-1.5 rounded-lg border border-slate-700 hover:bg-slate-800 text-slate-200"
                               >
                                 Edit
                               </button>
                               <button
                                 type="button"
+                                disabled={busy}
                                 onClick={async () => {
-                                  await toggleStudentStatus(
-                                    stu.id,
-                                    stu.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE',
-                                  );
-                                  await loadData();
+                                  setBusy(true);
+                                  setError(null);
+                                  try {
+                                    const nextStatus = stu.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE';
+                                    await toggleStudentStatus(stu.id, nextStatus);
+                                    await loadData();
+                                    setMessage(`Student ${stu.usn} set to ${nextStatus}.`);
+                                  } catch (err) {
+                                    setError(formatAdminError(err, 'Could not update student status.'));
+                                  } finally {
+                                    setBusy(false);
+                                  }
                                 }}
-                                className="px-2.5 py-1.5 rounded-lg border border-slate-700 hover:bg-slate-800 text-slate-200"
+                                className="px-2.5 py-1.5 rounded-lg border border-slate-700 hover:bg-slate-800 disabled:opacity-50 text-slate-200"
                               >
                                 {stu.status === 'ACTIVE' ? 'Deactivate' : 'Activate'}
                               </button>
@@ -1729,14 +1742,22 @@ export function AdminDashboard() {
                         </button>
                         <button
                           type="button"
+                          disabled={busy}
                           onClick={async () => {
-                            await toggleFacultyStatus(
-                              f.id,
-                              f.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE',
-                            );
-                            await loadData();
+                            setBusy(true);
+                            setError(null);
+                            try {
+                              const nextStatus = f.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE';
+                              await toggleFacultyStatus(f.id, nextStatus);
+                              await loadData();
+                              setMessage(`Faculty ${f.fullName} set to ${nextStatus}.`);
+                            } catch (err) {
+                              setError(formatAdminError(err, 'Could not update faculty status.'));
+                            } finally {
+                              setBusy(false);
+                            }
                           }}
-                          className="px-3 py-1.5 rounded-lg border border-slate-700 text-slate-200 hover:bg-slate-800"
+                          className="px-3 py-1.5 rounded-lg border border-slate-700 text-slate-200 hover:bg-slate-800 disabled:opacity-50"
                         >
                           {f.status}
                         </button>
@@ -1790,14 +1811,22 @@ export function AdminDashboard() {
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
+                        disabled={busy}
                         onClick={async () => {
-                          await updateAdminStatus(
-                            adm.uid,
-                            adm.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE',
-                          );
-                          await loadData();
+                          setBusy(true);
+                          setError(null);
+                          try {
+                            const nextStatus = adm.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE';
+                            await updateAdminStatus(adm.uid, nextStatus);
+                            await loadData();
+                            setMessage(`Administrator ${adm.email} set to ${nextStatus}.`);
+                          } catch (err) {
+                            setError(formatAdminError(err, 'Could not update administrator status.'));
+                          } finally {
+                            setBusy(false);
+                          }
                         }}
-                        className="px-2.5 py-1.5 rounded-lg border border-slate-700 text-slate-200 hover:bg-slate-800"
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-700 text-slate-200 hover:bg-slate-800 disabled:opacity-50"
                       >
                         {adm.status}
                       </button>
@@ -2402,14 +2431,22 @@ export function AdminDashboard() {
                           <td className="py-2.5 text-right space-x-1.5 whitespace-nowrap">
                             <button
                               type="button"
+                              disabled={busy}
                               onClick={async () => {
-                                await updateAttendanceSessionStatus(
-                                  ses.id,
-                                  ses.status === 'OPEN' ? 'CLOSED' : 'OPEN',
-                                );
-                                await loadData();
+                                setBusy(true);
+                                setError(null);
+                                try {
+                                  const nextStatus = ses.status === 'OPEN' ? 'CLOSED' : 'OPEN';
+                                  await updateAttendanceSessionStatus(ses.id, nextStatus);
+                                  await loadData();
+                                  setMessage(`Attendance session marked ${nextStatus}.`);
+                                } catch (err) {
+                                  setError(formatAdminError(err, 'Could not update attendance session status.'));
+                                } finally {
+                                  setBusy(false);
+                                }
                               }}
-                              className="px-2.5 py-1 rounded-lg border border-slate-700 hover:bg-slate-800 text-slate-200"
+                              className="px-2.5 py-1 rounded-lg border border-slate-700 hover:bg-slate-800 disabled:opacity-50 text-slate-200"
                             >
                               {ses.status === 'OPEN' ? 'Close' : 'Reopen'}
                             </button>
@@ -2726,11 +2763,37 @@ export function AdminDashboard() {
                   classId: editingStudent.classId,
                   uid: editingStudent.uid || '',
                 });
+                if (editStuPassword.trim()) {
+                  if (editStuPassword.length < 6) {
+                    throw new Error('New password must be at least 6 characters.');
+                  }
+                  const hashRes = await authFetch('/api/auth/hash-password', {
+                    method: 'POST',
+                    body: JSON.stringify({ password: editStuPassword }),
+                  });
+                  const hashJson = (await hashRes.json()) as { passwordHash?: string; error?: string };
+                  if (!hashRes.ok || !hashJson.passwordHash) {
+                    throw new Error(hashJson.error || 'Could not hash new password.');
+                  }
+                  await setStudentPassword(editingStudent.id, hashJson.passwordHash);
+                }
+                if (user) {
+                  await logAuditAction({
+                    actorUid: user.uid,
+                    actorEmail: user.email || '',
+                    action: 'UPDATE_STUDENT',
+                    entityType: 'students',
+                    entityId: editingStudent.id,
+                    reason: `Updated student ${editingStudent.usn}${editStuPassword.trim() ? ' (including password reset)' : ''}`,
+                  });
+                }
+                const updatedUsn = editingStudent.usn;
                 setEditingStudent(null);
+                setEditStuPassword('');
                 await loadData();
-                setMessage(`Student ${editingStudent.usn} updated.`);
+                setMessage(`Student ${updatedUsn} updated.`);
               } catch (err) {
-                setError(err instanceof Error ? err.message : 'Student update failed.');
+                setError(formatAdminError(err, 'Student update failed.'));
               } finally {
                 setBusy(false);
               }
@@ -2794,10 +2857,24 @@ export function AdminDashboard() {
                 className="w-full min-h-[40px] px-3 rounded-xl bg-[#0B1325] border border-slate-700 font-mono text-white"
               />
             </label>
+            <label className="space-y-1 block">
+              <span className="text-slate-300">Reset Student Login Password (optional)</span>
+              <input
+                type="password"
+                minLength={6}
+                value={editStuPassword}
+                onChange={(e) => setEditStuPassword(e.target.value)}
+                placeholder="Leave blank to keep existing password"
+                className="w-full min-h-[40px] px-3 rounded-xl bg-[#0B1325] border border-slate-700 text-white"
+              />
+            </label>
             <div className="flex gap-3 pt-2">
               <button
                 type="button"
-                onClick={() => setEditingStudent(null)}
+                onClick={() => {
+                  setEditingStudent(null);
+                  setEditStuPassword('');
+                }}
                 className="flex-1 min-h-[42px] rounded-xl border border-slate-700 text-slate-300 font-medium"
               >
                 Cancel

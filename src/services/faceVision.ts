@@ -20,15 +20,55 @@ export interface FaceAnalysisResult {
 
 let landmarkerInstance: FaceLandmarker | null = null;
 let landmarkerInitPromise: Promise<FaceLandmarker> | null = null;
+let activeDelegate: 'GPU' | 'CPU' = 'GPU';
+let preferCpuFallback = false;
+let lastDetectTimestampMs = 0;
+let lastErrorMessage: string | null = null;
+
+const WASM_BASE_PATHS = [
+  '/mediapipe/wasm',
+];
 
 const MODEL_URLS = [
   '/mediapipe/face_landmarker.task',
   'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
 ];
 
-async function createLandmarkerWithModel(
+const INIT_TIMEOUT_MS = 20_000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s.`));
+    }, ms);
+    promise
+      .then((val) => {
+        window.clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
+async function fetchModelBuffer(url: string): Promise<Uint8Array> {
+  const res = await fetch(url, { cache: 'no-store' });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} fetching model from ${url}`);
+  }
+  const buf = await res.arrayBuffer();
+  if (buf.byteLength < 100_000) {
+    throw new Error(`Downloaded model asset from ${url} is incomplete (${buf.byteLength} bytes).`);
+  }
+  return new Uint8Array(buf);
+}
+
+async function createLandmarkerWithDelegate(
   vision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>,
   modelUrl: string,
+  delegate: 'GPU' | 'CPU',
 ): Promise<FaceLandmarker> {
   const opts = {
     runningMode: 'VIDEO' as const,
@@ -39,31 +79,107 @@ async function createLandmarkerWithModel(
     minFacePresenceConfidence: 0.5,
     minTrackingConfidence: 0.5,
   };
+
   try {
-    return await FaceLandmarker.createFromOptions(vision, {
-      baseOptions: { modelAssetPath: modelUrl, delegate: 'GPU' },
-      ...opts,
-    });
+    return await withTimeout(
+      FaceLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: modelUrl, delegate },
+        ...opts,
+      }),
+      INIT_TIMEOUT_MS,
+      `MediaPipe ${delegate} initialization`,
+    );
   } catch {
-    return await FaceLandmarker.createFromOptions(vision, {
-      baseOptions: { modelAssetPath: modelUrl, delegate: 'CPU' },
-      ...opts,
-    });
+    // Fallback to explicit buffer load in case modelAssetPath fetch stalled or was intercepted
+    const modelAssetBuffer = await withTimeout(
+      fetchModelBuffer(modelUrl),
+      INIT_TIMEOUT_MS,
+      'Fetching MediaPipe model buffer',
+    );
+    return await withTimeout(
+      FaceLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetBuffer, delegate },
+        ...opts,
+      }),
+      INIT_TIMEOUT_MS,
+      `MediaPipe ${delegate} buffer initialization`,
+    );
   }
 }
 
-export async function getFaceLandmarker(): Promise<FaceLandmarker> {
-  if (landmarkerInstance) return landmarkerInstance;
+async function createLandmarkerWithModel(
+  vision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>,
+  modelUrl: string,
+  forceCpu = false,
+): Promise<{ instance: FaceLandmarker; delegate: 'GPU' | 'CPU' }> {
+  const delegates: Array<'GPU' | 'CPU'> =
+    forceCpu || preferCpuFallback ? ['CPU'] : ['GPU', 'CPU'];
+
+  let lastErr: unknown;
+  for (const delegate of delegates) {
+    try {
+      const instance = await createLandmarkerWithDelegate(vision, modelUrl, delegate);
+      return { instance, delegate };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error('Could not create MediaPipe Face Landmarker.');
+}
+
+export function getFaceVisionStatus(): {
+  ready: boolean;
+  delegate: 'GPU' | 'CPU';
+  lastError: string | null;
+} {
+  return {
+    ready: Boolean(landmarkerInstance),
+    delegate: activeDelegate,
+    lastError: lastErrorMessage,
+  };
+}
+
+export async function getFaceLandmarker(options?: { forceCpu?: boolean }): Promise<FaceLandmarker> {
+  const forceCpu = Boolean(options?.forceCpu);
+  if (landmarkerInstance && (!forceCpu || activeDelegate === 'CPU')) {
+    return landmarkerInstance;
+  }
+  if (forceCpu && landmarkerInstance && activeDelegate !== 'CPU') {
+    return reloadFaceLandmarker({ forceCpu: true });
+  }
   if (landmarkerInitPromise) return landmarkerInitPromise;
 
   landmarkerInitPromise = (async () => {
     try {
-      const vision = await FilesetResolver.forVisionTasks('/mediapipe/wasm');
+      lastErrorMessage = null;
+      let visionError: unknown;
+      let vision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>> | null = null;
+      for (const wasmPath of WASM_BASE_PATHS) {
+        try {
+          vision = await withTimeout(
+            FilesetResolver.forVisionTasks(wasmPath),
+            INIT_TIMEOUT_MS,
+            'Loading MediaPipe WASM runtime',
+          );
+          break;
+        } catch (err) {
+          visionError = err;
+        }
+      }
+      if (!vision) {
+        throw visionError || new Error('Could not load MediaPipe WASM runtime.');
+      }
+
       let lastError: unknown;
       for (const modelUrl of MODEL_URLS) {
         try {
-          const instance = await createLandmarkerWithModel(vision, modelUrl);
+          const { instance, delegate } = await createLandmarkerWithModel(vision, modelUrl, forceCpu);
           landmarkerInstance = instance;
+          activeDelegate = delegate;
+          if (delegate === 'CPU') {
+            preferCpuFallback = true;
+          }
+          lastDetectTimestampMs = 0;
           return instance;
         } catch (err) {
           lastError = err;
@@ -72,11 +188,30 @@ export async function getFaceLandmarker(): Promise<FaceLandmarker> {
       throw lastError || new Error('Could not initialize MediaPipe Face Landmarker.');
     } catch (err) {
       landmarkerInitPromise = null;
+      lastErrorMessage = err instanceof Error ? err.message : 'MediaPipe initialization failed.';
       throw err;
     }
   })();
 
   return landmarkerInitPromise;
+}
+
+export async function reloadFaceLandmarker(options?: { forceCpu?: boolean }): Promise<FaceLandmarker> {
+  if (options?.forceCpu) {
+    preferCpuFallback = true;
+  }
+  if (landmarkerInstance) {
+    try {
+      landmarkerInstance.close();
+    } catch {
+      // ignore teardown errors on stale WebGL/WASM context
+    }
+  }
+  landmarkerInstance = null;
+  landmarkerInitPromise = null;
+  lastDetectTimestampMs = 0;
+  lastErrorMessage = null;
+  return getFaceLandmarker({ forceCpu: options?.forceCpu });
 }
 
 function dist2D(a: NormalizedLandmark, b: NormalizedLandmark): number {
@@ -113,7 +248,7 @@ function estimateImageQuality(
   canvas: HTMLCanvasElement,
 ): { lightingStatus: FaceAnalysisResult['lightingStatus']; qualityScore: number } {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx || video.videoWidth === 0 || video.videoHeight === 0) {
+  if (!ctx || video.videoWidth <= 0 || video.videoHeight <= 0) {
     return { lightingStatus: 'GOOD', qualityScore: 0.65 };
   }
 
@@ -128,10 +263,12 @@ function estimateImageQuality(
     if (lm.y > maxY) maxY = lm.y;
   }
 
-  const sx = Math.max(0, Math.floor(minX * video.videoWidth));
-  const sy = Math.max(0, Math.floor(minY * video.videoHeight));
-  const sw = Math.max(32, Math.floor((maxX - minX) * video.videoWidth));
-  const sh = Math.max(32, Math.floor((maxY - minY) * video.videoHeight));
+  const sx = Math.min(Math.max(0, Math.floor(minX * video.videoWidth)), Math.max(0, video.videoWidth - 2));
+  const sy = Math.min(Math.max(0, Math.floor(minY * video.videoHeight)), Math.max(0, video.videoHeight - 2));
+  const maxW = Math.max(1, video.videoWidth - sx);
+  const maxH = Math.max(1, video.videoHeight - sy);
+  const sw = Math.min(maxW, Math.max(16, Math.floor((maxX - minX) * video.videoWidth)));
+  const sh = Math.min(maxH, Math.max(16, Math.floor((maxY - minY) * video.videoHeight)));
 
   const size = 64;
   canvas.width = size;
@@ -194,7 +331,25 @@ export function analyzeVideoFrame(
   timestampMs: number,
   offscreenCanvas: HTMLCanvasElement,
 ): FaceAnalysisResult {
-  const result = landmarker.detectForVideo(video, timestampMs);
+  if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
+    return {
+      faceCount: 0,
+      alignedInOval: false,
+      lightingStatus: 'GOOD',
+      qualityScore: 0,
+      ear: 0,
+      blinkScore: 0,
+      yaw: 0,
+      pitch: 0,
+      depthParallaxRatio: 0,
+      guidanceMessage: 'Waiting for camera video frames...',
+    };
+  }
+
+  const safeTimestampMs = Math.max(Math.floor(timestampMs), lastDetectTimestampMs + 1);
+  lastDetectTimestampMs = safeTimestampMs;
+
+  const result = landmarker.detectForVideo(video, safeTimestampMs);
   const faceCount = result.faceLandmarks.length;
 
   if (faceCount === 0) {
