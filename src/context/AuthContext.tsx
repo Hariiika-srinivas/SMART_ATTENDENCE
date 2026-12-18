@@ -14,6 +14,7 @@ import {
   logOut,
   signInWithGoogle,
 } from '../lib/firebase';
+import { fetchServerTimeApi } from '../services/apiClient';
 import {
   bootstrapInitialAdmin,
   getFacultyById,
@@ -100,11 +101,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const refreshServerTime = useCallback(async () => {
     try {
-      const res = await fetch('/api/time/server');
-      if (res.ok) {
-        const data = (await res.json()) as ServerTimeInfo;
-        setServerTime(data);
-      }
+      const data = await fetchServerTimeApi();
+      setServerTime(data);
     } catch {
       // ignore transient time sync error
     }

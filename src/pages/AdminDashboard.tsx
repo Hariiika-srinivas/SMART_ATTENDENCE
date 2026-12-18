@@ -23,7 +23,11 @@ import {
 } from 'lucide-react';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { useAuth } from '../context/AuthContext';
-import { authFetch } from '../lib/firebase';
+import {
+  getSecurityConfigApi,
+  hashPasswordApi,
+  syncSecurityConfigApi,
+} from '../services/apiClient';
 import { BiometricEnrollmentModal } from '../components/BiometricEnrollmentModal';
 import {
   createClassSection,
@@ -277,22 +281,12 @@ export function AdminDashboard() {
         setMinQualityScore(savedSecCfg.minQualityScore);
       } else {
         try {
-          const cfgRes = await authFetch('/api/config/security');
-          if (cfgRes.ok) {
-            const cfg = (await cfgRes.json()) as {
-              faceSimilarityThreshold: number;
-              padThresholds: {
-                minTemporalVariance: number;
-                minDepthParallax: number;
-                minQualityScore?: number;
-              };
-            };
+          const cfg = await getSecurityConfigApi();
+          if (cfg) {
             setSimilarityThreshold(cfg.faceSimilarityThreshold);
             setMinTemporalVar(cfg.padThresholds.minTemporalVariance);
             setMinDepthParallax(cfg.padThresholds.minDepthParallax);
-            if (typeof cfg.padThresholds.minQualityScore === 'number') {
-              setMinQualityScore(cfg.padThresholds.minQualityScore);
-            }
+            setMinQualityScore(cfg.padThresholds.minQualityScore);
           }
         } catch {
           // ignore transient config fetch error
@@ -384,21 +378,14 @@ export function AdminDashboard() {
         updatedBy: user?.email || user?.uid || 'admin',
       });
 
-      const res = await authFetch('/api/config/security', {
-        method: 'POST',
-        body: JSON.stringify({
-          faceSimilarityThreshold: Number(similarityThreshold.toFixed(3)),
-          padThresholds: {
-            minTemporalVariance: Number(minTemporalVar.toFixed(4)),
-            minDepthParallax: Number(minDepthParallax.toFixed(3)),
-            minQualityScore: Number(minQualityScore.toFixed(2)),
-          },
-        }),
+      await syncSecurityConfigApi({
+        faceSimilarityThreshold: Number(similarityThreshold.toFixed(3)),
+        padThresholds: {
+          minTemporalVariance: Number(minTemporalVar.toFixed(4)),
+          minDepthParallax: Number(minDepthParallax.toFixed(3)),
+          minQualityScore: Number(minQualityScore.toFixed(2)),
+        },
       });
-      if (!res.ok) {
-        const errJson = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(errJson.error || 'Failed to synchronize thresholds to server.');
-      }
 
       if (user) {
         await logAuditAction({
@@ -1209,15 +1196,7 @@ export function AdminDashboard() {
                     if (stuPassword.length < 6) {
                       throw new Error('Student password must be at least 6 characters.');
                     }
-                    const hashRes = await authFetch('/api/auth/hash-password', {
-                      method: 'POST',
-                      body: JSON.stringify({ password: stuPassword }),
-                    });
-                    const hashJson = (await hashRes.json()) as { passwordHash?: string; error?: string };
-                    if (!hashRes.ok || !hashJson.passwordHash) {
-                      throw new Error(hashJson.error || 'Could not hash student password.');
-                    }
-                    passwordHash = hashJson.passwordHash;
+                    passwordHash = await hashPasswordApi(stuPassword);
                   }
 
                   const id = await registerStudentRecord({
@@ -1367,15 +1346,7 @@ export function AdminDashboard() {
                     if (facPassword.length < 6) {
                       throw new Error('Faculty password must be at least 6 characters.');
                     }
-                    const hashRes = await authFetch('/api/auth/hash-password', {
-                      method: 'POST',
-                      body: JSON.stringify({ password: facPassword }),
-                    });
-                    const hashJson = (await hashRes.json()) as { passwordHash?: string; error?: string };
-                    if (!hashRes.ok || !hashJson.passwordHash) {
-                      throw new Error(hashJson.error || 'Could not hash password.');
-                    }
-                    passwordHash = hashJson.passwordHash;
+                    passwordHash = await hashPasswordApi(facPassword);
                   }
 
                   const id = await createFacultyMember({
@@ -2767,15 +2738,8 @@ export function AdminDashboard() {
                   if (editStuPassword.length < 6) {
                     throw new Error('New password must be at least 6 characters.');
                   }
-                  const hashRes = await authFetch('/api/auth/hash-password', {
-                    method: 'POST',
-                    body: JSON.stringify({ password: editStuPassword }),
-                  });
-                  const hashJson = (await hashRes.json()) as { passwordHash?: string; error?: string };
-                  if (!hashRes.ok || !hashJson.passwordHash) {
-                    throw new Error(hashJson.error || 'Could not hash new password.');
-                  }
-                  await setStudentPassword(editingStudent.id, hashJson.passwordHash);
+                  const passwordHash = await hashPasswordApi(editStuPassword);
+                  await setStudentPassword(editingStudent.id, passwordHash);
                 }
                 if (user) {
                   await logAuditAction({
@@ -3011,15 +2975,7 @@ export function AdminDashboard() {
                   if (editFacPassword.length < 6) {
                     throw new Error('New password must be at least 6 characters.');
                   }
-                  const hashRes = await authFetch('/api/auth/hash-password', {
-                    method: 'POST',
-                    body: JSON.stringify({ password: editFacPassword }),
-                  });
-                  const hashJson = (await hashRes.json()) as { passwordHash?: string; error?: string };
-                  if (!hashRes.ok || !hashJson.passwordHash) {
-                    throw new Error(hashJson.error || 'Could not hash new password.');
-                  }
-                  passwordHash = hashJson.passwordHash;
+                  passwordHash = await hashPasswordApi(editFacPassword);
                 }
                 await updateFacultyByAdmin(editingFaculty.id, {
                   fullName: editingFaculty.fullName,

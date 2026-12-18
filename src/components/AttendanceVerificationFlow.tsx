@@ -13,7 +13,12 @@ import {
   Radio,
   RefreshCw,
 } from 'lucide-react';
-import { authFetch } from '../lib/firebase';
+import {
+  startLivenessApi,
+  verifyBeaconApi,
+  verifyFaceApi,
+  verifyLivenessApi,
+} from '../services/apiClient';
 import {
   analyzeVideoFrame,
   drawFaceLandmarksOverlay,
@@ -187,35 +192,25 @@ export function AttendanceVerificationFlow({
     setBleScanning(true);
     setErrorMessage(null);
     try {
-      const res = await authFetch('/api/beacon/verify', {
-        method: 'POST',
-        body: JSON.stringify({
-          studentId: student.id,
-          session: {
-            id: session.id,
-            classroomId: session.classroomId,
-            sessionDate: session.sessionDate,
-            startTime: session.startTime,
-            endTime: session.endTime,
-            status: session.status,
-          },
-          expectedBeacon: {
-            uuid: classroom.beaconUuid,
-            major: classroom.major,
-            minor: classroom.minor,
-            rssiThreshold: classroom.rssiThreshold,
-          },
-          detectedBeacon: detected,
-        }),
+      const json = await verifyBeaconApi({
+        studentId: student.id,
+        session: {
+          id: session.id,
+          classroomId: session.classroomId,
+          sessionDate: session.sessionDate,
+          startTime: session.startTime,
+          endTime: session.endTime,
+          status: session.status,
+        },
+        expectedBeacon: {
+          uuid: classroom.beaconUuid,
+          major: classroom.major,
+          minor: classroom.minor,
+          rssiThreshold: classroom.rssiThreshold,
+        },
+        detectedBeacon: detected,
       });
-      const json = (await res.json()) as {
-        verified?: boolean;
-        beaconToken?: string;
-        isSimulated?: boolean;
-        error?: string;
-        failedStage?: string;
-      };
-      if (!res.ok || !json.verified || !json.beaconToken) {
+      if (!json.verified || !json.beaconToken) {
         await logFailure('FAILED', 'PENDING', 'PENDING', json.error || 'Beacon verification failed.');
         throw new Error(json.error || 'Beacon verification failed.');
       }
@@ -223,26 +218,13 @@ export function AttendanceVerificationFlow({
       setBeaconToken(json.beaconToken);
       setBeaconIsSimulated(Boolean(json.isSimulated));
 
-      // Step 6: Request randomized liveness challenge from server
-      const chRes = await authFetch('/api/liveness/start', {
-        method: 'POST',
-        body: JSON.stringify({
-          studentId: student.id,
-          sessionId: session.id,
-          classroomId: session.classroomId,
-          beaconToken: json.beaconToken,
-        }),
+      // Step 6: Request randomized liveness challenge
+      const chJson = await startLivenessApi({
+        studentId: student.id,
+        sessionId: session.id,
+        classroomId: session.classroomId,
+        beaconToken: json.beaconToken,
       });
-      const chJson = (await chRes.json()) as {
-        challengeId?: string;
-        challengeToken?: string;
-        sequence?: LivenessChallengeType[];
-        expiresAt?: number;
-        error?: string;
-      };
-      if (!chRes.ok || !chJson.challengeId || !chJson.sequence) {
-        throw new Error(chJson.error || 'Could not initialize liveness challenge.');
-      }
 
       setChallengeId(chJson.challengeId);
       setChallengeToken(chJson.challengeToken || null);
@@ -484,28 +466,19 @@ export function AttendanceVerificationFlow({
           const dList = depthSamplesRef.current;
           const maxDepth = dList.length ? Math.max(...dList) : 0;
 
-          const livRes = await authFetch('/api/liveness/verify', {
-            method: 'POST',
-            body: JSON.stringify({
-              challengeId,
-              challengeToken: challengeTokenRef.current,
-              studentId: currentStudentId,
-              sessionId: activeSession.id,
-              classroomId: activeSession.classroomId,
-              stepResults: stepResultsRef.current,
-              maxFacesDetected: maxFacesRef.current,
-              averageQualityScore: Number(avgQ.toFixed(3)),
-              temporalMotionScore: Number(yawVar.toFixed(4)),
-              depthParallaxScore: Number(maxDepth.toFixed(4)),
-            }),
+          const livJson = await verifyLivenessApi({
+            challengeId,
+            challengeToken: challengeTokenRef.current,
+            studentId: currentStudentId,
+            sessionId: activeSession.id,
+            classroomId: activeSession.classroomId,
+            stepResults: stepResultsRef.current,
+            maxFacesDetected: maxFacesRef.current,
+            averageQualityScore: Number(avgQ.toFixed(3)),
+            temporalMotionScore: Number(yawVar.toFixed(4)),
+            depthParallaxScore: Number(maxDepth.toFixed(4)),
           });
-          const livJson = (await livRes.json()) as {
-            verified?: boolean;
-            livenessToken?: string;
-            error?: string;
-            failedStage?: string;
-          };
-          if (!livRes.ok || !livJson.verified || !livJson.livenessToken) {
+          if (!livJson.verified || !livJson.livenessToken) {
             await logFailure(
               beaconStatus,
               'FAILED',
@@ -529,40 +502,27 @@ export function AttendanceVerificationFlow({
             throw new Error('Biometric template not found. Complete biometric enrollment first.');
           }
 
-          const faceRes = await authFetch('/api/face/verify', {
-            method: 'POST',
-            body: JSON.stringify({
-              studentId: currentStudentId,
-              session: {
-                id: activeSession.id,
-                classroomId: activeSession.classroomId,
-                sessionDate: activeSession.sessionDate,
-                startTime: activeSession.startTime,
-                endTime: activeSession.endTime,
-                status: activeSession.status,
-              },
-              livenessToken: livJson.livenessToken,
-              liveEmbedding,
-              storedTemplate: {
-                encryptedEmbedding: storedTemplate.encryptedEmbedding,
-                iv: storedTemplate.iv,
-                authTag: storedTemplate.authTag,
-                modelVersion: storedTemplate.modelVersion,
-              },
-            }),
+          const faceJson = await verifyFaceApi({
+            studentId: currentStudentId,
+            session: {
+              id: activeSession.id,
+              classroomId: activeSession.classroomId,
+              sessionDate: activeSession.sessionDate,
+              startTime: activeSession.startTime,
+              endTime: activeSession.endTime,
+              status: activeSession.status,
+            },
+            livenessToken: livJson.livenessToken,
+            liveEmbedding,
+            storedTemplate: {
+              encryptedEmbedding: storedTemplate.encryptedEmbedding,
+              iv: storedTemplate.iv,
+              authTag: storedTemplate.authTag,
+              modelVersion: storedTemplate.modelVersion,
+            },
           });
-          const faceJson = (await faceRes.json()) as {
-            verified?: boolean;
-            similarityScore?: number;
-            threshold?: number;
-            modelVersion?: string;
-            verifiedAt?: string;
-            verificationReceipt?: string;
-            error?: string;
-            failedStage?: string;
-          };
 
-          if (!faceRes.ok || !faceJson.verified || !faceJson.verificationReceipt) {
+          if (!faceJson.verified || !faceJson.verificationReceipt) {
             await logFailure(
               beaconStatus,
               'PASSED',

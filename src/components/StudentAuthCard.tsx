@@ -7,7 +7,7 @@ import {
   ShieldCheck,
   UserPlus,
 } from 'lucide-react';
-import { authFetch } from '../lib/firebase';
+import { hashPasswordApi, verifyPasswordApi } from '../services/apiClient';
 import {
   getStudentByUsn,
   getStudentPrivateContact,
@@ -158,17 +158,7 @@ export function StudentAuthCard({
         );
       }
 
-      const res = await authFetch('/api/auth/verify-password', {
-        method: 'POST',
-        body: JSON.stringify({
-          password: loginPassword,
-          passwordHash: contact.passwordHash,
-        }),
-      });
-      const json = (await res.json()) as { valid?: boolean; error?: string };
-      if (!res.ok || !json.valid) {
-        throw new Error(json.error || 'Incorrect USN or password.');
-      }
+      await verifyPasswordApi(loginPassword, contact.passwordHash);
 
       await onSignedIn(student);
     } catch (err) {
@@ -188,15 +178,8 @@ export function StudentAuthCard({
     setBusy(true);
     setError(null);
     try {
-      const hashRes = await authFetch('/api/auth/hash-password', {
-        method: 'POST',
-        body: JSON.stringify({ password: setupPassword }),
-      });
-      const hashJson = (await hashRes.json()) as { passwordHash?: string; error?: string };
-      if (!hashRes.ok || !hashJson.passwordHash) {
-        throw new Error(hashJson.error || 'Failed to secure password.');
-      }
-      await setStudentPassword(needsInitialPasswordFor.id, hashJson.passwordHash);
+      const passwordHash = await hashPasswordApi(setupPassword);
+      await setStudentPassword(needsInitialPasswordFor.id, passwordHash);
       const targetStudent = needsInitialPasswordFor;
       setNeedsInitialPasswordFor(null);
       setSetupPassword('');
@@ -250,14 +233,7 @@ export function StudentAuthCard({
 
     setBusy(true);
     try {
-      const hashRes = await authFetch('/api/auth/hash-password', {
-        method: 'POST',
-        body: JSON.stringify({ password: regPassword }),
-      });
-      const hashJson = (await hashRes.json()) as { passwordHash?: string; error?: string };
-      if (!hashRes.ok || !hashJson.passwordHash) {
-        throw new Error(hashJson.error || 'Failed to secure password.');
-      }
+      const passwordHash = await hashPasswordApi(regPassword);
 
       await registerStudentRecord({
         uid,
@@ -267,7 +243,7 @@ export function StudentAuthCard({
         phone: cleanPhone,
         departmentId,
         classId,
-        passwordHash: hashJson.passwordHash,
+        passwordHash,
       });
 
       await onSignedUp(cleanUsn);

@@ -13,8 +13,15 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
+const configPath = [
+  path.join(__dirname, 'firebase-applet-config.json'),
+  path.resolve(process.cwd(), 'firebase-applet-config.json'),
+].find((p) => fs.existsSync(p));
+if (!configPath) {
+  throw new Error('firebase-applet-config.json not found.');
+}
 const firebaseConfig = JSON.parse(
-  fs.readFileSync(path.join(__dirname, 'firebase-applet-config.json'), 'utf8'),
+  fs.readFileSync(configPath, 'utf8'),
 ) as { projectId: string; firestoreDatabaseId: string; appId?: string };
 
 // Deterministic project-scoped fallback keys when env vars are unset so deploys & multi-instance Cloud Run
@@ -395,7 +402,7 @@ function decryptEmbedding(
   return JSON.parse(decrypted.toString('utf8')) as number[];
 }
 
-async function startServer() {
+export function createApiApp() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
@@ -434,12 +441,15 @@ async function startServer() {
       return;
     }
     const parts = passwordHash.split('$');
-    if (parts.length !== 3 || parts[0] !== 'scrypt') {
+    if (parts.length !== 3 || (parts[0] !== 'scrypt' && parts[0] !== 'pbkdf2')) {
       res.status(400).json({ error: 'Unsupported password hash format.' });
       return;
     }
-    const [, salt, storedHex] = parts;
-    const derived = crypto.scryptSync(password, salt, 64);
+    const [scheme, salt, storedHex] = parts;
+    const derived =
+      scheme === 'scrypt'
+        ? crypto.scryptSync(password, salt, 64)
+        : crypto.pbkdf2Sync(password, Buffer.from(salt, 'hex'), 100_000, 64, 'sha256');
     const stored = Buffer.from(storedHex, 'hex');
     const match = derived.length === stored.length && crypto.timingSafeEqual(derived, stored);
     if (!match) {
@@ -1113,6 +1123,12 @@ async function startServer() {
     res.status(404).json({ error: 'API route not found.' });
   });
 
+  return app;
+}
+
+async function startServer() {
+  const app = createApiApp();
+
   if (IS_PROD) {
     const distPath = path.resolve(__dirname, 'dist');
     const publicMediapipePath = path.resolve(__dirname, 'public', 'mediapipe');
@@ -1146,4 +1162,6 @@ async function startServer() {
   });
 }
 
-void startServer();
+if (!process.env.VERCEL) {
+  void startServer();
+}

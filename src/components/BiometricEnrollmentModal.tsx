@@ -9,7 +9,7 @@ import {
   Loader2,
   RefreshCw,
 } from 'lucide-react';
-import { authFetch } from '../lib/firebase';
+import { encryptFaceTemplateApi } from '../services/apiClient';
 import {
   analyzeVideoFrame,
   averageAndNormalizeEmbeddings,
@@ -261,32 +261,19 @@ export function BiometricEnrollmentModal({
     setBusy(true);
     try {
       const avgEmbedding = averageAndNormalizeEmbeddings(nextSamples);
-      const res = await authFetch('/api/face/encrypt-template', {
-        method: 'POST',
-        body: JSON.stringify({
-          embedding: avgEmbedding,
-          consentAccepted: true,
-          sampleCount: nextSamples.length,
-        }),
+      const encrypted = await encryptFaceTemplateApi({
+        embedding: avgEmbedding,
+        consentAccepted: true,
+        sampleCount: nextSamples.length,
       });
-      const json = (await res.json()) as {
-        encryptedEmbedding?: string;
-        iv?: string;
-        authTag?: string;
-        modelVersion?: string;
-        error?: string;
-      };
-      if (!res.ok || !json.encryptedEmbedding || !json.iv || !json.authTag) {
-        throw new Error(json.error || 'Failed to encrypt biometric template.');
-      }
 
       await saveEncryptedFaceEmbedding({
         studentId: student.id,
         uid,
-        encryptedEmbedding: json.encryptedEmbedding,
-        iv: json.iv,
-        authTag: json.authTag,
-        modelVersion: json.modelVersion || 'mediapipe-arcface-hybrid-v1.0',
+        encryptedEmbedding: encrypted.encryptedEmbedding,
+        iv: encrypted.iv,
+        authTag: encrypted.authTag,
+        modelVersion: encrypted.modelVersion || 'mediapipe-arcface-hybrid-v1.0',
         sampleCount: nextSamples.length,
       });
 

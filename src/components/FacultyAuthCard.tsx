@@ -7,7 +7,7 @@ import {
   ShieldCheck,
   UserPlus,
 } from 'lucide-react';
-import { authFetch } from '../lib/firebase';
+import { hashPasswordApi, verifyPasswordApi } from '../services/apiClient';
 import {
   getFacultyByCode,
   getFacultyPrivateContact,
@@ -135,17 +135,7 @@ export function FacultyAuthCard({
         );
       }
 
-      const res = await authFetch('/api/auth/verify-password', {
-        method: 'POST',
-        body: JSON.stringify({
-          password: loginPassword,
-          passwordHash: contact.passwordHash,
-        }),
-      });
-      const json = (await res.json()) as { valid?: boolean; error?: string };
-      if (!res.ok || !json.valid) {
-        throw new Error(json.error || 'Incorrect Faculty ID or password.');
-      }
+      await verifyPasswordApi(loginPassword, contact.passwordHash);
 
       await onSignedIn(faculty);
     } catch (err) {
@@ -198,14 +188,7 @@ export function FacultyAuthCard({
 
     setBusy(true);
     try {
-      const hashRes = await authFetch('/api/auth/hash-password', {
-        method: 'POST',
-        body: JSON.stringify({ password: regPassword }),
-      });
-      const hashJson = (await hashRes.json()) as { passwordHash?: string; error?: string };
-      if (!hashRes.ok || !hashJson.passwordHash) {
-        throw new Error(hashJson.error || 'Could not secure password.');
-      }
+      const passwordHash = await hashPasswordApi(regPassword);
 
       await registerFacultyAccount({
         uid,
@@ -213,7 +196,7 @@ export function FacultyAuthCard({
         fullName: cleanName,
         email: cleanEmail,
         departmentId,
-        passwordHash: hashJson.passwordHash,
+        passwordHash,
       });
 
       if (onSignedUp) {
